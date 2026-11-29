@@ -128,7 +128,7 @@ const StockItemDialog: React.FC<Props> = ({ open, onClose, item, initialName, in
               type="number"
               value={form.minQuantity || ''}
               onChange={e => set('minQuantity', Math.max(0, parseFloat(e.target.value) || 0))}
-              helperText="Предупредим, когда меньше"
+              helperText="При достижении порога или ниже. 0 — без порога"
               slotProps={{
                 input: { endAdornment: <InputAdornment position="end">{unitLabel}</InputAdornment> },
                 htmlInput: { min: 0, step: 'any', inputMode: 'decimal' },

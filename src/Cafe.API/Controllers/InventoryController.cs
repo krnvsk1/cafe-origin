@@ -93,7 +93,7 @@ namespace Cafe.API.Controllers
                 var s = search.Trim().ToLower();
                 query = query.Where(i => i.Name.ToLower().Contains(s) || (i.Category != null && i.Category.ToLower().Contains(s)));
             }
-            if (lowOnly) query = query.Where(i => i.Kind == StockItemKinds.Raw && i.Quantity <= i.MinQuantity && (i.MinQuantity > 0 || i.Quantity < 0));
+            if (lowOnly) query = LowStock(query);
 
             var items = await query.OrderBy(i => i.Category).ThenBy(i => i.Name).ToListAsync();
             var ids = items.Select(i => i.Id).ToList();
@@ -105,6 +105,35 @@ namespace Cafe.API.Controllers
             var calc = items.Any(i => i.Kind == StockItemKinds.Semi) ? await _inventory.LoadCalculatorAsync() : null;
 
             return Ok(items.Select(i => ToDto(i, semiCards.Contains(i.Id), calc)));
+        }
+
+        private static IQueryable<StockItem> LowStock(IQueryable<StockItem> items) =>
+            items.Where(i => i.Kind == StockItemKinds.Raw && i.Quantity <= i.MinQuantity && (i.MinQuantity > 0 || i.Quantity < 0));
+
+        [HttpGet("items/low-stock-export")]
+        public async Task<IActionResult> GetLowStockExport(CancellationToken ct)
+        {
+            var low = LowStock(_context.StockItems.AsNoTracking().Where(i => !i.IsArchived));
+            var items = await low.OrderBy(i => i.Category).ThenBy(i => i.Name)
+                .Select(i => new { i.Id, i.Name, i.Category, i.Unit, i.Quantity, i.MinQuantity })
+                .ToListAsync(ct);
+            var counts = await _context.StockDocumentLines.AsNoTracking()
+                .Where(l => low.Any(i => i.Id == l.StockItemId)
+                    && l.Document != null && l.Document.Type == StockDocumentTypes.Receipt
+                    && l.Document.Status == StockDocumentStatuses.Posted
+                    && l.Document.Supplier != null && !l.Document.Supplier.IsArchived)
+                .GroupBy(l => new { l.StockItemId, SupplierId = l.Document!.SupplierId, l.Document.Supplier!.Name })
+                .Select(g => new { g.Key.StockItemId, g.Key.SupplierId, g.Key.Name,
+                    Deliveries = g.Select(l => l.DocumentId).Distinct().Count() })
+                .ToListAsync(ct);
+            var suppliers = counts.OrderByDescending(s => s.Deliveries).ThenBy(s => s.Name).ThenBy(s => s.SupplierId)
+                .ToLookup(s => s.StockItemId);
+
+            return Ok(items.Select(i => new
+            {
+                i.Name, i.Category, i.Unit, i.Quantity, i.MinQuantity,
+                suppliers = suppliers[i.Id].Take(3).Select(s => new { s.Name, s.Deliveries })
+            }));
         }
 
         // GET: api/inventory/items/categories

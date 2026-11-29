@@ -336,6 +336,49 @@ export const useInventorySummary = (opts: { enabled?: boolean } = {}) =>
     queryFn: () => apiClient.get('/api/inventory/summary').then(r => r.data),
   });
 
+interface LowStockExportRow {
+  name: string;
+  category: string | null;
+  unit: StockUnit;
+  quantity: number;
+  minQuantity: number;
+  suppliers: { name: string; deliveries: number }[];
+}
+
+export const useLowStockPreview = (enabled: boolean) =>
+  useQuery({
+    queryKey: [KEY, 'low-stock-export'],
+    queryFn: ({ signal }) => apiClient.get<LowStockExportRow[]>('/api/inventory/items/low-stock-export', { signal }).then(r => r.data),
+    enabled,
+  });
+
+export function downloadLowStock(data: LowStockExportRow[]) {
+  if (!data.length) return;
+
+  const quote = (value: string) => {
+    const safe = /^[\s]*[=+@-]/.test(value) || /^[\t\r\n]/.test(value) ? "'" + value : value;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  };
+  const rows = [['Позиция', 'Категория', 'Ед.', 'Остаток', 'Мин. остаток', 'Поставщик 1', 'Поставщик 2', 'Поставщик 3'].map(quote).join(';')];
+  for (const item of data) {
+    const vendors = [0, 1, 2].map(index => {
+      const supplier = item.suppliers[index];
+      return quote(supplier ? `${supplier.name} (накладных: ${supplier.deliveries})` : '');
+    });
+    rows.push([
+      quote(item.name), quote(item.category ?? ''), quote(UNIT_LABELS[item.unit] ?? item.unit),
+      String(item.quantity).replace('.', ','), String(item.minQuantity).replace('.', ','), ...vendors,
+    ].join(';'));
+  }
+
+  const url = URL.createObjectURL(new Blob(['\uFEFF', rows.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'zakanchivayushchiesya-ostatki.csv';
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export const useStockItems = (params: { search?: string; kind?: StockItemKind; category?: string; lowOnly?: boolean; includeArchived?: boolean } = {}) =>
   useQuery<StockItem[]>({
     queryKey: [KEY, 'items', params],

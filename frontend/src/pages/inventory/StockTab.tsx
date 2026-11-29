@@ -1,17 +1,19 @@
 import * as React from 'react';
 import {
   Box, TextField, InputAdornment, Button, Typography, CircularProgress, Chip, FormControlLabel, Switch,
-  ToggleButtonGroup, ToggleButton, useTheme,
+  ToggleButtonGroup, ToggleButton, useTheme, IconButton,
 } from '@mui/material';
 import {
   Search as SearchIcon, Add as AddIcon, Inventory2Outlined as InventoryIcon, ChevronRight as ChevronRightIcon,
-  WarningAmberRounded as WarningIcon,
+  WarningAmberRounded as WarningIcon, AssessmentOutlined as ReportIcon, EditOutlined as EditIcon,
 } from '@mui/icons-material';
 import {
   useStockItems, useStockCategories, fmtQty, fmtMoney, UNIT_LABELS, type StockItem,
 } from '../../api/inventory';
+import { P, useCan } from '../../auth/permissions';
 import { tokens } from '../../theme';
 import { Panel, ListRow, ListHeader, EmptyState, Pill } from './ui';
+import LowStockDialog from './LowStockDialog';
 import StockItemDialog from './StockItemDialog';
 import ItemHistoryDialog from './ItemHistoryDialog';
 
@@ -25,6 +27,9 @@ interface Props {
 
 const StockTab: React.FC<Props> = ({ mode, lowOnlyDefault = false, onOpenDocument, onOpenSemiCard }) => {
   const theme = useTheme();
+  const can = useCan();
+  const canEdit = can(P.InventoryManage);
+  const [showLowStock, setShowLowStock] = React.useState(false);
   const t = tokens[theme.palette.mode];
   const [search, setSearch] = React.useState('');
   const [debounced, setDebounced] = React.useState('');
@@ -94,10 +99,15 @@ const StockTab: React.FC<Props> = ({ mode, lowOnlyDefault = false, onOpenDocumen
             />
           </>
         )}
+        <Button variant="outlined" startIcon={<ReportIcon />} onClick={() => setShowLowStock(true)}>
+          Низкие остатки
+        </Button>
         <Button variant="contained" color="secondary" startIcon={<AddIcon />} onClick={() => setEditing(null)} sx={{ ml: { md: 'auto' } }}>
           Позиция
         </Button>
       </Box>
+
+      <LowStockDialog open={showLowStock} onClose={() => setShowLowStock(false)} />
 
       {categories.length > 0 && (
         <Box sx={{ display: 'flex', gap: 1, overflowX: 'auto', pb: 0.5, mx: { xs: -2, sm: 0 }, px: { xs: 2, sm: 0 }, scrollbarWidth: 'none' }}>
@@ -132,7 +142,8 @@ const StockTab: React.FC<Props> = ({ mode, lowOnlyDefault = false, onOpenDocumen
               <Box sx={{ width: 24 }} />
             </ListHeader>
             {items.map(item => (
-              <ListRow key={item.id} onClick={() => openItem(item)} muted={item.isArchived}>
+              <Box key={item.id} sx={{ display: 'flex', alignItems: 'center', borderBottom: '1px solid', borderColor: 'divider' }}>
+              <ListRow onClick={() => openItem(item)} muted={item.isArchived}>
                 <Box sx={{ flex: 1, minWidth: 0 }}>
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
                     <Typography sx={{ fontWeight: 600 }}>{item.name}</Typography>
@@ -147,6 +158,7 @@ const StockTab: React.FC<Props> = ({ mode, lowOnlyDefault = false, onOpenDocumen
                   </Box>
                   <Typography variant="body2" color="text.secondary" noWrap>
                     {item.category || 'Без категории'}
+                    {mode === 'catalog' && item.kind === 'raw' && ` · ${item.minQuantity > 0 ? `мин. ${fmtQty(item.minQuantity, item.unit)}` : 'порог не задан'}`}
                     <Box component="span" sx={{ display: { md: 'none' } }}>
                       {' · '}{fmtMoney(item.unitCost)}/{UNIT_LABELS[item.unit]}
                     </Box>
@@ -177,6 +189,12 @@ const StockTab: React.FC<Props> = ({ mode, lowOnlyDefault = false, onOpenDocumen
                 </Box>
                 <ChevronRightIcon sx={{ color: 'text.secondary', display: { xs: 'none', sm: 'block' } }} />
               </ListRow>
+              {mode === 'catalog' && item.kind === 'raw' && canEdit && (
+                <IconButton size="small" sx={{ mr: 1 }} aria-label={`Изменить минимальный остаток: ${item.name}`} onClick={() => setEditing(item)}>
+                  <EditIcon fontSize="small" />
+                </IconButton>
+              )}
+              </Box>
             ))}
             {mode === 'stock' && (
               <Box sx={{ display: 'flex', justifyContent: 'space-between', px: { xs: 2, sm: 2.5 }, py: 1.75, borderTop: '1px solid', borderColor: 'divider' }}>
