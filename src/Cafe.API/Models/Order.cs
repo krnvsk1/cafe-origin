@@ -87,6 +87,16 @@ namespace Cafe.API.Models
         [Column("paid_at")]
         public DateTime? PaidAt { get; set; }
 
+        [Column("refunded_at")]
+        public DateTime? RefundedAt { get; set; }
+
+        [Column("refunded_by")]
+        public int? RefundedBy { get; set; }
+
+        [MaxLength(300)]
+        [Column("refund_reason")]
+        public string? RefundReason { get; set; }
+
         // Онлайн-заказ виден кухне/курьерам только после оплаты
         [NotMapped]
         public bool IsVisibleToStaff => PaymentMethod != "online" || PaymentStatus == "paid";

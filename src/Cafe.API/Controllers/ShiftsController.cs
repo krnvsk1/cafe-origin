@@ -22,6 +22,16 @@ namespace Cafe.API.Controllers
         private readonly ILogger<ShiftsController> _logger;
         private readonly WebPushService _push;
 
+        public sealed class ChangeOrderPaymentRequest
+        {
+            public string PaymentMethod { get; set; } = string.Empty;
+        }
+
+        public sealed class RefundPosOrderRequest
+        {
+            public string Reason { get; set; } = string.Empty;
+        }
+
         public ShiftsController(ApplicationDbContext context, ShiftService shifts, FiscalService fiscal, ILogger<ShiftsController> logger, WebPushService push)
         {
             _push = push;
@@ -32,6 +42,143 @@ namespace Cafe.API.Controllers
         }
 
         private IActionResult Fail(ShiftService.ShiftException ex) => BadRequest(new { message = ex.Message });
+
+        private static DateTime OrderShiftMoment(string source, string paymentStatus, DateTime createdAt, DateTime? paidAt, DateTime? closedAt)
+        {
+            if (source == SiteOrdersController.Source && closedAt.HasValue) return closedAt.Value;
+            if (paymentStatus == "paid" && paidAt.HasValue) return paidAt.Value;
+            return createdAt;
+        }
+
+        private static bool DuringShift(DateTime moment, VenueShift shift, DateTime now) =>
+            moment >= shift.OpenedAt && moment < (shift.ClosedAt ?? now);
+
+        private async Task LockOrderAsync(int id)
+        {
+            _ = await _context.Orders.FromSqlInterpolated($"SELECT * FROM orders WHERE id = {id} FOR UPDATE")
+                .Select(order => order.Id).FirstOrDefaultAsync();
+        }
+
+        // PUT: api/shifts/orders/{id}/payment — поменять наличные на карту или обратно.
+        // При уже пробитом чеке сначала возвращаем старую фискальную продажу, затем пробиваем новую.
+        [HttpPut("orders/{id:int}/payment")]
+        [HasPermission(Permissions.ChecksAll, Permissions.Pos)]
+        public async Task<IActionResult> ChangeOrderPayment(int id, [FromBody] ChangeOrderPaymentRequest request)
+        {
+            var method = request.PaymentMethod?.Trim().ToLowerInvariant();
+            if (method is not (CheckPayments.Cash or CheckPayments.Card))
+                return BadRequest(new { message = "Выберите наличные или карту" });
+
+            await using var tx = await _context.Database.BeginTransactionAsync();
+            await LockOrderAsync(id);
+            var order = await _context.Orders.FirstOrDefaultAsync(o => o.Id == id);
+            if (order == null || order.CheckId != null || order.BanquetId != null
+                || (order.Source != PosController.Source && order.Source != SiteOrdersController.Source))
+                return NotFound(new { message = "Кассовый или сайт-заказ не найден" });
+            if (order.Source == SiteOrdersController.Source && !User.HasPermission(Permissions.ChecksAll)) return Forbid();
+            if (order.Source == PosController.Source && !User.HasPermission(Permissions.ChecksAll) && !User.HasPermission(Permissions.Pos)) return Forbid();
+            if (order.Status == OrderStatuses.Cancelled || order.PaymentStatus != "paid")
+                return Conflict(new { message = "Менять оплату можно только у действующего оплаченного заказа" });
+            if (order.PaymentMethod == "online")
+                return BadRequest(new { message = "Онлайн-оплату нельзя переключить на наличные или карту. Сначала верните заказ через ЮKassa." });
+            if (order.PaymentMethod == method)
+                return BadRequest(new { message = "Этот способ оплаты уже выбран" });
+
+            var receipts = await _context.FiscalReceipts.AsNoTracking().Where(r => r.OrderId == id && r.CheckId == null).OrderBy(r => r.Id).ToListAsync();
+            if (receipts.LastOrDefault()?.Status == FiscalStatuses.Processing)
+                return Conflict(new { message = "Касса ещё не ответила по предыдущему чеку — сначала проверьте его" });
+            var fiscalOn = await _fiscal.EnabledAsync();
+            object? returned = null;
+            if (FiscalService.IsSold(receipts))
+            {
+                if (!fiscalOn) return BadRequest(new { message = "Чек уже пробит, но онлайн-касса выключена — без неё сменить способ оплаты нельзя" });
+                FiscalReceipt ret;
+                try { ret = await _fiscal.PrintAsync(id, FiscalKinds.Return, User.GetUserId(), HttpContext.RequestAborted); }
+                catch (FiscalException ex)
+                {
+                    await tx.CommitAsync();
+                    return BadRequest(new { message = $"Возврат старого чека не пробит — способ оплаты не изменён: {ex.Message}" });
+                }
+                if (ret.Status != FiscalStatuses.Done)
+                {
+                    await tx.CommitAsync();
+                    return Conflict(new { message = ret.Status == FiscalStatuses.Processing
+                        ? "Касса не ответила на возврат. Способ оплаты не изменён — проверьте чек и повторите"
+                        : $"Чек возврата не пробит: {ret.Error ?? "ошибка кассы"}. Способ оплаты не изменён", returned = FiscalController.View(ret) });
+                }
+                returned = FiscalController.View(ret);
+            }
+
+            var was = order.PaymentMethod;
+            order.PaymentMethod = method;
+            order.PaidAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
+            await tx.CommitAsync();
+
+            object? fiscal = null;
+            if (fiscalOn && order.Total > 0)
+            {
+                try { fiscal = FiscalController.View(await _fiscal.PrintAsync(id, FiscalKinds.Sell, User.GetUserId(), HttpContext.RequestAborted)); }
+                catch (FiscalException ex) { fiscal = new { status = FiscalStatuses.Error, error = ex.Message }; }
+            }
+            _logger.LogInformation("💳 Заказ #{OrderId}: способ оплаты {Was} → {Now}, изменил {User}", id, was, method, User.GetUserId());
+            return Ok(new { id, paymentMethod = method, returned, fiscal, fiscalSkipped = fiscalOn ? null : "disabled" });
+        }
+
+        // POST: api/shifts/orders/{id}/refund — полный возврат наличных/карты по чеку кассы.
+        // Физически деньги возвращает сотрудник; если продажа пробивалась в АТОЛ, здесь также пробивается чек возврата.
+        [HttpPost("orders/{id:int}/refund")]
+        [HasPermission(Permissions.ChecksAll, Permissions.Pos)]
+        public async Task<IActionResult> RefundPosOrder(int id, [FromBody] RefundPosOrderRequest request)
+        {
+            var reason = request.Reason?.Trim() ?? string.Empty;
+            if (reason.Length is < 3 or > 300) return BadRequest(new { message = "Укажите причину возврата (3–300 символов)" });
+
+            await using var tx = await _context.Database.BeginTransactionAsync();
+            await LockOrderAsync(id);
+            var order = await _context.Orders.FirstOrDefaultAsync(o => o.Id == id && o.Source == PosController.Source);
+            if (order == null) return NotFound(new { message = "Кассовый заказ не найден" });
+            if (!User.HasPermission(Permissions.ChecksAll) && !User.HasPermission(Permissions.Pos)) return Forbid();
+            if (order.PaymentStatus != "paid" || order.PaymentMethod is not (CheckPayments.Cash or CheckPayments.Card))
+                return Conflict(new { message = "Возврат доступен только по оплаченному чеку наличными или картой" });
+            if (!OrderStatuses.IsCompleted(order.Status) && order.Status != OrderStatuses.Cancelled)
+                return Conflict(new { message = "Сначала завершите заказ или отмените его — возврат не должен оставлять активный заказ в работе" });
+
+            var receipts = await _context.FiscalReceipts.AsNoTracking().Where(r => r.OrderId == id && r.CheckId == null).OrderBy(r => r.Id).ToListAsync();
+            if (receipts.LastOrDefault()?.Status == FiscalStatuses.Processing)
+                return Conflict(new { message = "Касса ещё не ответила по предыдущему чеку — сначала проверьте его" });
+            var fiscalOn = await _fiscal.EnabledAsync();
+            object? returned = null;
+            if (FiscalService.IsSold(receipts))
+            {
+                if (!fiscalOn) return BadRequest(new { message = "Чек уже пробит, но онлайн-касса выключена — возврат чека невозможен" });
+                FiscalReceipt ret;
+                try { ret = await _fiscal.PrintAsync(id, FiscalKinds.Return, User.GetUserId(), HttpContext.RequestAborted); }
+                catch (FiscalException ex)
+                {
+                    await tx.CommitAsync();
+                    return BadRequest(new { message = $"Чек возврата не пробит: {ex.Message}. Оплата не изменена" });
+                }
+                if (ret.Status != FiscalStatuses.Done)
+                {
+                    await tx.CommitAsync();
+                    return Conflict(new { message = ret.Status == FiscalStatuses.Processing
+                        ? "Касса не ответила на возврат. Отметка возврата не сохранена — проверьте чек и повторите"
+                        : $"Чек возврата не пробит: {ret.Error ?? "ошибка кассы"}", returned = FiscalController.View(ret) });
+                }
+                returned = FiscalController.View(ret);
+            }
+
+            order.PaymentStatus = "refunded";
+            order.RefundedAt = DateTime.UtcNow;
+            order.RefundedBy = User.GetUserId();
+            order.RefundReason = reason;
+            await _context.SaveChangesAsync();
+            await tx.CommitAsync();
+            _logger.LogInformation("💸 Возврат заказа кассы #{OrderId}: {Amount} ₽, способ {Method}, причина {Reason}, выполнил {User}",
+                id, order.Total, order.PaymentMethod, reason, User.GetUserId());
+            return Ok(new { id, paymentStatus = order.PaymentStatus, returned, fiscalSkipped = fiscalOn ? null : "disabled" });
+        }
 
         // GET: api/shifts/current — открыта ли смена заведения, моя смена, кто сейчас работает
         [HttpGet("current")]
@@ -260,16 +407,34 @@ namespace Cafe.API.Controllers
 
             // Заказы с сайта, закрытые за смену
             var siteOrders = await _context.Orders.AsNoTracking()
-                .Where(o => o.Source == SiteOrdersController.Source && o.ClosedAt != null && o.ClosedAt >= from && o.Status != OrderStatuses.Cancelled)
-                .Select(o => new { o.Id, o.PaymentMethod, o.Total }).ToListAsync();
-            var siteLive = siteOrders.Where(o => !refunds.Orders.Contains(o.Id)).ToList();
+                .Where(o => o.Source == SiteOrdersController.Source
+                    && ((o.ClosedAt != null && o.ClosedAt >= from && o.Status != OrderStatuses.Cancelled)
+                        || o.RefundedAt >= from))
+                .Select(o => new { o.Id, o.Status, o.PaymentStatus, o.PaymentMethod, o.Total }).ToListAsync();
+            var siteLive = siteOrders.Where(o => o.Status != OrderStatuses.Cancelled && o.PaymentStatus == "paid" && !refunds.Orders.Contains(o.Id)).ToList();
             var site = new
             {
-                orders = siteOrders.Count,
+                orders = siteOrders.Count(o => o.Status != OrderStatuses.Cancelled),
                 cash = siteLive.Where(o => o.PaymentMethod == CheckPayments.Cash).Sum(o => o.Total),
                 card = siteLive.Where(o => o.PaymentMethod == CheckPayments.Card).Sum(o => o.Total),
                 online = siteLive.Where(o => o.PaymentMethod == "online").Sum(o => o.Total),
                 refunds = siteOrders.Where(o => refunds.Orders.Contains(o.Id)).Sum(o => o.Total),
+            };
+
+            // Касса: выручка по фактической оплате, неоплаченные предчеки в неё не входят.
+            var posOrders = await _context.Orders.AsNoTracking()
+                .Where(o => o.Source == PosController.Source
+                    && (o.CreatedAt >= from || o.PaidAt >= from || o.RefundedAt >= from))
+                .Select(o => new { o.Id, o.Status, o.PaymentStatus, o.PaymentMethod, o.Total })
+                .ToListAsync();
+            var posLive = posOrders.Where(o => o.Status != OrderStatuses.Cancelled && o.PaymentStatus == "paid" && !refunds.Orders.Contains(o.Id)).ToList();
+            var pos = new
+            {
+                orders = posOrders.Count(o => o.Status != OrderStatuses.Cancelled),
+                open = posOrders.Count(o => o.Status != OrderStatuses.Cancelled && o.PaymentStatus != "paid"),
+                cash = posLive.Where(o => o.PaymentMethod == CheckPayments.Cash).Sum(o => o.Total),
+                card = posLive.Where(o => o.PaymentMethod == CheckPayments.Card).Sum(o => o.Total),
+                refunds = posOrders.Where(o => refunds.Orders.Contains(o.Id)).Sum(o => o.Total),
             };
 
             // Банкеты: оплаты, внесённые за смену
@@ -282,8 +447,8 @@ namespace Cafe.API.Controllers
                 card = pays.Where(p => p.Method == CheckPayments.Card).Sum(p => p.Amount),
             };
 
-            var cash = hall.cash + site.cash + banquets.cash;
-            var card = hall.card + site.card + banquets.card;
+            var cash = hall.cash + site.cash + pos.cash + banquets.cash;
+            var card = hall.card + site.card + pos.card + banquets.card;
             return Ok(new
             {
                 s.Id,
@@ -291,13 +456,14 @@ namespace Cafe.API.Controllers
                 s.OpenedAt,
                 hall,
                 site,
+                pos,
                 banquets,
                 totals = new
                 {
                     cash,
                     card,
                     online = site.online,
-                    refunds = hall.refunds + site.refunds,
+                    refunds = hall.refunds + site.refunds + pos.refunds,
                     revenue = cash + card + site.online,
                 },
             });
@@ -436,17 +602,33 @@ namespace Cafe.API.Controllers
                     Refunds = g.Sum(c => c.Status == CheckStatuses.Closed && refunded.Contains(c.Id) ? c.Total : 0m),
                 })
                 .ToDictionaryAsync(x => x.ShiftId);
+            // Касса и сайт создают заказы отдельно от столовых счетов — добавляем их по времени оплаты/закрытия.
+            var now = DateTime.UtcNow;
+            var rangeStart = shifts.Count == 0 ? DateTime.SpecifyKind(today.AddDays(-14).AddHours(-3), DateTimeKind.Utc) : shifts.Min(s => s.OpenedAt);
+            var rangeEnd = shifts.Count == 0 ? DateTime.SpecifyKind(today.AddDays(1).AddHours(-3), DateTimeKind.Utc) : shifts.Max(s => s.ClosedAt ?? now);
+            var orderRows = await _context.Orders.AsNoTracking()
+                .Where(o => o.Source != WaiterController.Source && o.CheckId == null && o.BanquetId == null)
+                .Where(o => (o.CreatedAt >= rangeStart && o.CreatedAt < rangeEnd)
+                    || (o.PaidAt >= rangeStart && o.PaidAt < rangeEnd)
+                    || (o.ClosedAt >= rangeStart && o.ClosedAt < rangeEnd))
+                .Select(o => new { o.Id, o.Source, o.Status, o.PaymentStatus, o.PaymentMethod, o.Total, o.CreatedAt, o.PaidAt, o.ClosedAt })
+                .ToListAsync();
             // Банкеты: оплаты (предоплата и расчёт), внесённые за время смены, и банкеты, закрытые в смену
             var bq = await BanquetsInAsync(shifts);
             var waiters = await _context.WaiterShifts.AsNoTracking().Where(w => ids.Contains(w.VenueShiftId) && w.ApprovedAt != null)
                 .GroupBy(w => w.VenueShiftId).Select(g => new { ShiftId = g.Key, Count = g.Select(w => w.UserId).Distinct().Count() })
                 .ToDictionaryAsync(x => x.ShiftId, x => x.Count);
             var names = await WaiterController.StaffNamesAsync(_context, shifts.SelectMany(s => new[] { s.OpenedByUserId, s.ClosedByUserId }));
-
             return Ok(shifts.Select(s =>
             {
                 var x = totals.GetValueOrDefault(s.Id);
                 var b = bq.GetValueOrDefault(s.Id) ?? BanquetTotals.Empty;
+                var shiftOrders = orderRows.Where(o => DuringShift(OrderShiftMoment(o.Source, o.PaymentStatus, o.CreatedAt, o.PaidAt, o.ClosedAt), s, now)).ToList();
+                var paidOrders = shiftOrders.Where(o => o.PaymentStatus == "paid" && o.Status != OrderStatuses.Cancelled && !refunds.Orders.Contains(o.Id)).ToList();
+                var orderRefunds = refunds.Entries.Where(r => r.OrderId.HasValue && DuringShift(r.At, s, now)).Sum(r => r.Amount);
+                var orderCash = paidOrders.Where(o => o.PaymentMethod == CheckPayments.Cash).Sum(o => o.Total);
+                var orderCard = paidOrders.Where(o => o.PaymentMethod == CheckPayments.Card).Sum(o => o.Total);
+                var orderOnline = paidOrders.Where(o => o.PaymentMethod == "online").Sum(o => o.Total);
                 return new
                 {
                     s.Id,
@@ -456,12 +638,13 @@ namespace Cafe.API.Controllers
                     openedBy = names.GetValueOrDefault(s.OpenedByUserId ?? 0),
                     closedBy = names.GetValueOrDefault(s.ClosedByUserId ?? 0),
                     waiters = waiters.GetValueOrDefault(s.Id),
-                    checks = x?.Checks ?? 0,
-                    openChecks = x?.Open ?? 0,
-                    revenue = (x?.Revenue ?? 0) + b.Cash + b.Card,
-                    cash = (x?.Cash ?? 0) + b.Cash,
-                    card = (x?.Card ?? 0) + b.Card,
-                    refunds = x?.Refunds ?? 0,
+                    checks = (x?.Checks ?? 0) + shiftOrders.Count,
+                    openChecks = (x?.Open ?? 0) + shiftOrders.Count(o => o.PaymentStatus != "paid" && o.Status != OrderStatuses.Cancelled),
+                    revenue = (x?.Revenue ?? 0) + b.Cash + b.Card + orderCash + orderCard + orderOnline,
+                    cash = (x?.Cash ?? 0) + b.Cash + orderCash,
+                    card = (x?.Card ?? 0) + b.Card + orderCard,
+                    online = orderOnline,
+                    refunds = (x?.Refunds ?? 0) + orderRefunds,
                     banquets = b.Closed,
                     banquetRevenue = b.Cash + b.Card,
                 };
@@ -475,10 +658,23 @@ namespace Cafe.API.Controllers
         {
             var s = await _context.VenueShifts.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id);
             if (s == null) return NotFound(new { message = "Смена не найдена" });
+            var now = DateTime.UtcNow;
+            var shiftEnd = s.ClosedAt ?? now;
             var checks = await _context.TableChecks.AsNoTracking().Include(c => c.Table).Where(c => c.VenueShiftId == id).OrderBy(c => c.OpenedAt).ToListAsync();
+            var saleOrders = await _context.Orders.AsNoTracking().Include(o => o.OrderItems).ThenInclude(i => i.SelectedAddons)
+                .Where(o => o.Source != WaiterController.Source && o.CheckId == null && o.BanquetId == null)
+                .Where(o => (o.CreatedAt >= s.OpenedAt && o.CreatedAt < shiftEnd)
+                    || (o.PaidAt >= s.OpenedAt && o.PaidAt < shiftEnd)
+                    || (o.ClosedAt >= s.OpenedAt && o.ClosedAt < shiftEnd))
+                .ToListAsync();
+            saleOrders = saleOrders.Where(o => DuringShift(OrderShiftMoment(o.Source, o.PaymentStatus, o.CreatedAt, o.PaidAt, o.ClosedAt), s, now)).ToList();
+            var saleOrderIds = saleOrders.Select(o => o.Id).ToList();
+            var orderReceipts = await _context.FiscalReceipts.AsNoTracking()
+                .Where(r => r.OrderId != null && saleOrderIds.Contains(r.OrderId.Value)).OrderBy(r => r.Id).ToListAsync();
+            var refunds = await Refunds.LoadAsync(_context);
             var waiters = await _context.WaiterShifts.AsNoTracking().Where(w => w.VenueShiftId == id && w.ApprovedAt != null).OrderBy(w => w.OpenedAt).ToListAsync();
             var names = await WaiterController.StaffNamesAsync(_context,
-                waiters.Select(w => (int?)w.UserId).Concat(waiters.Select(w => w.ApprovedBy)).Concat(checks.Select(c => c.WaiterId)).Concat(checks.Select(c => c.PaymentChangedBy)).Concat(checks.Select(c => c.RefundedBy))
+                waiters.Select(w => (int?)w.UserId).Concat(waiters.Select(w => w.ApprovedBy)).Concat(checks.Select(c => c.WaiterId)).Concat(checks.Select(c => c.PaymentChangedBy)).Concat(checks.Select(c => c.RefundedBy)).Concat(saleOrders.Select(o => o.CashierId))
                     .Append(s.OpenedByUserId).Append(s.ClosedByUserId));
             var openTotals = await OpenTotalsAsync(checks.Where(c => c.Status == CheckStatuses.Open).Select(c => c.Id).ToList());
             var ids = checks.Select(c => (int?)c.Id).ToList();
@@ -496,6 +692,11 @@ namespace Cafe.API.Controllers
                 var lastOther = all.LastOrDefault(x => x.Kind == other && x.Status == FiscalStatuses.Done)?.Id ?? 0;
                 var mine = all.Where(r => r.Kind == kind && r.Id > lastOther).ToList();
                 var r = mine.LastOrDefault(x => x.Status == FiscalStatuses.Done) ?? mine.LastOrDefault();
+                return r == null ? null : new { r.Status, r.Error, r.FiscalDocumentNumber };
+            }
+            object? OrderFiscal(int orderId, string kind)
+            {
+                var r = orderReceipts.LastOrDefault(x => x.OrderId == orderId && x.Kind == kind);
                 return r == null ? null : new { r.Status, r.Error, r.FiscalDocumentNumber };
             }
             // Возвращён: пробитых возвратов не меньше, чем продаж — деньги отдали гостю, это 
@@ -535,6 +736,30 @@ namespace Cafe.API.Controllers
                 // Банкеты, закрытые в эту смену, и деньги по банкетам, внесённые за смену
                 banquets = bq.List,
                 banquetMoney = new { cash = bq.Cash, card = bq.Card },
+                orders = saleOrders.OrderBy(o => OrderShiftMoment(o.Source, o.PaymentStatus, o.CreatedAt, o.PaidAt, o.ClosedAt)).Select(o => new
+                {
+                    o.Id,
+                    o.Source,
+                    o.Status,
+                    o.PaymentStatus,
+                    o.PaymentMethod,
+                    o.Total,
+                    o.CustomerName,
+                    o.DeliveryType,
+                    o.CreatedAt,
+                    o.PaidAt,
+                    o.ClosedAt,
+                    cashier = o.CashierId == null ? null : names.GetValueOrDefault(o.CashierId.Value),
+                    refunded = refunds.Orders.Contains(o.Id),
+                    items = o.OrderItems.Select(i => new
+                    {
+                        i.Name,
+                        i.Quantity,
+                        addons = i.SelectedAddons.Select(a => a.AddonName).ToList(),
+                    }),
+                    fiscal = OrderFiscal(o.Id, FiscalKinds.Sell),
+                    fiscalReturn = OrderFiscal(o.Id, FiscalKinds.Return),
+                }),
                 checks = checks.Select(c => new
                 {
                     c.Id,

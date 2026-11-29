@@ -6,6 +6,7 @@ using Cafe.API.Extensions;
 using Cafe.API.Models;
 using Cafe.API.Services;
 using Cafe.API.Services.Fiscal;
+using Cafe.API.Services.Printing;
 
 namespace Cafe.API.Controllers
 {
@@ -16,6 +17,7 @@ namespace Cafe.API.Controllers
     [ApiController]
     [Route("api/pos")]
     [HasPermission(Permissions.Pos)]
+    [RequireServiceMode(ServiceModeFeature.Pos)]
     public class PosController : ControllerBase
     {
         public const string Source = "pos";
@@ -26,14 +28,20 @@ namespace Cafe.API.Controllers
         private readonly IOrderEventBus _events;
         private readonly FiscalService _fiscal;
         private readonly ILogger<PosController> _logger;
+        private readonly PrintService _print;
+        private readonly BrandSettingsProvider _brand;
+        private readonly IInventoryService _inventory;
 
-        public PosController(ApplicationDbContext context, IOrderStatusService statusService, IOrderEventBus events, FiscalService fiscal, ILogger<PosController> logger)
+        public PosController(ApplicationDbContext context, IOrderStatusService statusService, IOrderEventBus events, FiscalService fiscal, ILogger<PosController> logger, PrintService print, BrandSettingsProvider brand, IInventoryService inventory)
         {
             _context = context;
             _statusService = statusService;
             _events = events;
             _fiscal = fiscal;
             _logger = logger;
+            _print = print;
+            _brand = brand;
+            _inventory = inventory;
         }
 
         public class PosAddonRequest
@@ -85,6 +93,8 @@ namespace Cafe.API.Controllers
             var payment = request.PaymentMethod?.Trim().ToLowerInvariant();
             if (payment is not ("cash" or "card")) return BadRequest(new { message = "Выберите способ оплаты" });
 
+            var modes = await ServiceModesProvider.GetAsync(_context);
+
             var (built, total, buildError) = await BuildItemsAsync(_context, request.Items, request.OrderType);
             if (buildError != null) return BadRequest(new { message = buildError });
 
@@ -103,8 +113,7 @@ namespace Cafe.API.Controllers
                 Notes = string.IsNullOrWhiteSpace(request.Comment) ? null : request.Comment.Trim(),
                 Status = OrderStatuses.New,
                 PaymentMethod = payment,
-                PaymentStatus = "paid",
-                PaidAt = DateTime.UtcNow,
+                PaymentStatus = "unpaid",
                 Source = Source,
                 CashierId = cashierId,
                 CreatedAt = DateTime.UtcNow,
@@ -126,50 +135,209 @@ namespace Cafe.API.Controllers
                 total -= d;
             }
             order.Total = total;
-            if (payment == "cash" && request.CashReceived.HasValue && request.CashReceived.Value < total)
-                return BadRequest(new { message = $"Получено меньше суммы чека ({total:0.##} ₽)" });
-
             _context.Orders.Add(order);
             await _context.SaveChangesAsync();
+            if (modes.KitchenEnabled && request.SendToKitchen)
+                await _statusService.ChangeStatusAsync(order, OrderStatuses.Preparing);
             await tx.CommitAsync();
 
             _events.Publish(new OrderEvent("created", order.Id, order.UserId, order.Status, null, DateTime.UtcNow));
+            _logger.LogInformation("🧾 Касса: предчек заказа #{OrderId} на {Total} ₽ ({Payment}), кассир {CashierId}", order.Id, order.Total, payment, cashierId);
 
-            // Сразу в работу: кухня видит заказ, продукты списываются по техкартам
-            if (request.SendToKitchen)
-                await _statusService.ChangeStatusAsync(order, OrderStatuses.Preparing);
-
-            _logger.LogInformation("🧾 Касса: заказ #{OrderId} на {Total} ₽ ({Payment}), кассир {CashierId}", order.Id, order.Total, payment, cashierId);
-
-            // Чек на кассе АТОЛ. Если касса недоступна — заказ всё равно принят, чек можно повторить из списка заказов
-            object? fiscal = null;
-            if (order.Total > 0 && await _fiscal.EnabledAsync())
+            if (!modes.KitchenEnabled || !request.SendToKitchen)
             {
-                try { fiscal = FiscalController.View(await _fiscal.PrintAsync(order.Id, Models.FiscalKinds.Sell, cashierId, HttpContext.RequestAborted)); }
-                catch (FiscalException ex) { fiscal = new { status = Models.FiscalStatuses.Error, error = ex.Message }; }
+                try { await EnqueuePrecheckAsync(order.Id); }
+                catch (Exception ex) { _logger.LogError(ex, "Не удалось автоматически напечатать предчек заказа #{OrderId}", order.Id); }
             }
 
             return Ok(new
             {
-                fiscal,
                 order.Id,
                 order.Total,
                 order.Status,
                 order.PaymentMethod,
-                change = payment == "cash" && request.CashReceived.HasValue ? request.CashReceived.Value - total : (decimal?)null,
+                order.PaymentStatus,
                 customerFound = customerUserId.HasValue
             });
         }
 
-        // GET: api/pos/orders?all=false — заказы за сегодня (по умолчанию — принятые на кассе)
-        [HttpGet("orders")]
-        public async Task<IActionResult> Today([FromQuery] bool all = false)
+        public class PosPaymentRequest
         {
-            var since = StartOfTodayUtc();
-            var query = _context.Orders.AsNoTracking().Where(o => o.CreatedAt >= since);
-            if (!all) query = query.Where(o => o.Source == Source);
+            public string PaymentMethod { get; set; } = "cash";
+            public decimal? CashReceived { get; set; }
+        }
 
-            var orders = await query
+        [HttpPost("orders/{id:int}/pay")]
+        public async Task<IActionResult> Pay(int id, [FromBody] PosPaymentRequest request)
+        {
+            var payment = request.PaymentMethod?.Trim().ToLowerInvariant();
+            if (payment is not ("cash" or "card")) return BadRequest(new { message = "Выберите способ оплаты" });
+            await using var tx = await _context.Database.BeginTransactionAsync();
+            await LockOrderAsync(id);
+            var order = await _context.Orders.Include(o => o.OrderItems).FirstOrDefaultAsync(o => o.Id == id && o.Source == Source);
+            if (order == null) return NotFound(new { message = "Заказ кассы не найден" });
+            if (order.PaymentStatus != "unpaid" || order.Status == OrderStatuses.Cancelled)
+                return Conflict(new { message = "Заказ уже оплачен или отменён" });
+            if (order.Total <= 0 || order.OrderItems.Count == 0) return BadRequest(new { message = "В заказе нет позиций" });
+            if (payment == "cash" && request.CashReceived.HasValue && request.CashReceived.Value < order.Total)
+                return BadRequest(new { message = $"Получено меньше суммы чека ({order.Total:0.##} ₽)" });
+
+            order.PaymentMethod = payment;
+            order.PaymentStatus = "paid";
+            order.PaidAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
+            _events.Publish(new OrderEvent("paid", order.Id, order.UserId, order.Status, null, DateTime.UtcNow));
+            await tx.CommitAsync();
+
+            object? fiscal = null;
+            if (order.Total > 0 && await _fiscal.EnabledAsync())
+            {
+                try { fiscal = FiscalController.View(await _fiscal.PrintAsync(order.Id, Models.FiscalKinds.Sell, User.GetUserId(), HttpContext.RequestAborted)); }
+                catch (FiscalException ex) { fiscal = new { status = Models.FiscalStatuses.Error, error = ex.Message }; }
+            }
+            return Ok(new
+            {
+                order.Id, order.Total, order.Status, order.PaymentMethod, fiscal,
+                change = payment == "cash" && request.CashReceived.HasValue ? request.CashReceived.Value - order.Total : (decimal?)null
+            });
+        }
+
+        [HttpPost("orders/{id:int}/precheck")]
+        public async Task<IActionResult> PrintPrecheck(int id)
+        {
+            var order = await _context.Orders.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && x.Source == Source);
+            if (order == null) return NotFound(new { message = "Заказ кассы не найден" });
+            try { return Ok(new { jobId = await EnqueuePrecheckAsync(id) }); }
+            catch (InvalidOperationException ex) { return BadRequest(new { message = ex.Message }); }
+        }
+
+        private async Task<int> EnqueuePrecheckAsync(int orderId)
+        {
+            var settings = await _print.SettingsAsync();
+            if (!settings.Enabled) throw new InvalidOperationException("Принтер счетов не настроен — включите его в «Настройке интеграций» → «Принтер счетов»");
+            var order = await _context.Orders.Include(o => o.OrderItems).ThenInclude(i => i.SelectedAddons)
+                .FirstAsync(o => o.Id == orderId && o.Source == Source);
+            if (order.Status == OrderStatuses.Cancelled) throw new InvalidOperationException("Нельзя напечатать предчек отменённого заказа");
+            var lines = order.OrderItems.Where(i => i.Quantity > 0).Select(i =>
+            {
+                var addons = i.SelectedAddons.Select(a => a.Quantity > 1 ? $"{a.AddonName} x{a.Quantity}" : a.AddonName).ToList();
+                var name = addons.Count > 0 ? $"{i.Name} + {string.Join(", ", addons)}" : i.Name;
+                var unit = i.Price + i.SelectedAddons.Sum(a => a.Price * a.Quantity);
+                return new PrecheckLine(name, i.Quantity, unit, unit * i.Quantity);
+            }).ToList();
+            if (lines.Count == 0) throw new InvalidOperationException("В заказе нет блюд");
+            var adjustment = order.DiscountAmount > 0
+                ? new[] { new PrecheckAdjustment("Скидка", -order.DiscountAmount) }
+                : null;
+            var data = new PrecheckData((await _brand.GetAsync()).DisplayName, "", $"заказ №{order.Id}", null, null,
+                order.CreatedAt, DateTime.UtcNow, lines, settings.Footer, Title: "Счёт для гостя", Adjustments: adjustment,
+                Info: new[] { order.DeliveryType });
+            var job = await _print.EnqueueAsync("precheck", order.Id, $"Предчек: заказ №{order.Id}", PrintService.Precheck(settings, data), User.GetUserId());
+            return job.Id;
+        }
+
+        [HttpPut("orders/{id:int}")]
+        public async Task<IActionResult> UpdateDraft(int id, [FromBody] PosOrderRequest request)
+        {
+            await using var tx = await _context.Database.BeginTransactionAsync();
+            await LockOrderAsync(id);
+            var order = await _context.Orders.Include(o => o.OrderItems).ThenInclude(i => i.SelectedAddons)
+                .FirstOrDefaultAsync(o => o.Id == id && o.Source == Source);
+            if (order == null) return NotFound(new { message = "Заказ кассы не найден" });
+            var paid = order.PaymentStatus == "paid";
+            var editableStatus = order.Status is OrderStatuses.New or OrderStatuses.Accepted
+                || (paid && OrderStatuses.IsCompleted(order.Status));
+            if ((!paid && order.PaymentStatus != "unpaid")
+                || !editableStatus
+                || (!paid && order.StockDeductedAt != null))
+                return Conflict(new { message = "Заказ можно изменить до начала приготовления или после завершения. Заказ в работе или отменённый заказ менять нельзя" });
+            if (paid && order.PaymentMethod is not ("cash" or "card"))
+                return Conflict(new { message = "Оплаченный онлайн-заказ нельзя редактировать здесь — сначала оформите возврат через ЮKassa" });
+            if (request.Items.Count is 0 or > 100 || request.Items.Any(i => i.Quantity is <= 0 or > 99 || i.Addons.Any(a => a.Quantity is <= 0 or > 20)))
+                return BadRequest(new { message = "Проверьте состав и количество позиций" });
+            if (!OrderTypes.Contains(request.OrderType)) return BadRequest(new { message = "Выберите: в зале или с собой" });
+            var payment = request.PaymentMethod?.Trim().ToLowerInvariant();
+            if (payment is not ("cash" or "card")) return BadRequest(new { message = "Выберите способ оплаты" });
+            var (built, total, error) = await BuildItemsAsync(_context, request.Items, request.OrderType);
+            if (error != null) return BadRequest(new { message = error });
+
+            var discount = 0m;
+            if (request.DiscountValue is > 0 && !string.IsNullOrEmpty(request.DiscountType))
+            {
+                if (!User.HasPermission(Permissions.Discounts)) return StatusCode(403, new { message = "Нет права добавлять скидки" });
+                if (WaiterController.ValidateDiscount(new WaiterController.DiscountRequest { Type = request.DiscountType, Value = request.DiscountValue }) is { } discountError)
+                    return BadRequest(new { message = discountError });
+                discount = DiscountTypes.Of(request.DiscountType, request.DiscountValue, total);
+            }
+
+            var receipts = await _context.FiscalReceipts.AsNoTracking().Where(x => x.OrderId == id && x.CheckId == null).OrderBy(x => x.Id).ToListAsync();
+            if (receipts.LastOrDefault()?.Status == FiscalStatuses.Processing)
+                return Conflict(new { message = "Касса ещё не ответила по предыдущему чеку — сначала проверьте его" });
+            var fiscalOn = await _fiscal.EnabledAsync();
+            object? returned = null;
+            if (paid && FiscalService.IsSold(receipts))
+            {
+                if (!fiscalOn)
+                    return Conflict(new { message = "Чек уже пробит, но онлайн-касса выключена — без неё нельзя изменить закрытый заказ" });
+                FiscalReceipt ret;
+                try { ret = await _fiscal.PrintAsync(id, FiscalKinds.Return, User.GetUserId(), HttpContext.RequestAborted); }
+                catch (FiscalException ex)
+                {
+                    await tx.CommitAsync();
+                    return Conflict(new { message = $"Чек возврата не пробит — заказ не изменён: {ex.Message}" });
+                }
+                if (ret.Status != FiscalStatuses.Done)
+                {
+                    await tx.CommitAsync();
+                    return Conflict(new { message = ret.Status == FiscalStatuses.Processing
+                        ? "Касса не ответила на возврат. Заказ не изменён — проверьте чек и повторите"
+                        : $"Чек возврата не пробит: {ret.Error ?? "ошибка кассы"}. Заказ не изменён", returned = FiscalController.View(ret) });
+                }
+                returned = FiscalController.View(ret);
+            }
+            var previousStatus = order.Status;
+            await _inventory.OnOrderStatusChangedAsync(order, previousStatus, OrderStatuses.Cancelled);
+            _context.OrderItems.RemoveRange(order.OrderItems);
+            order.OrderItems = built!;
+            order.DeliveryType = request.OrderType;
+            order.Address = request.OrderType == "В зале" ? "В зале" : "Самовывоз";
+            order.PaymentMethod = payment;
+            order.Notes = string.IsNullOrWhiteSpace(request.Comment) ? null : request.Comment.Trim();
+            order.ManualDiscount = discount;
+            order.ManualDiscountBy = discount > 0 ? User.GetUserId() : null;
+            order.DiscountAmount = discount;
+            order.Total = total - discount;
+            if (paid) order.PaidAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
+            await _inventory.OnOrderStatusChangedAsync(order, OrderStatuses.Cancelled, previousStatus);
+            await _context.SaveChangesAsync();
+            _events.Publish(new OrderEvent("updated", order.Id, order.UserId, order.Status, null, DateTime.UtcNow));
+            await tx.CommitAsync();
+
+            object? fiscal = null;
+            if (paid && fiscalOn && order.Total > 0)
+            {
+                try { fiscal = FiscalController.View(await _fiscal.PrintAsync(id, FiscalKinds.Sell, User.GetUserId(), HttpContext.RequestAborted)); }
+                catch (FiscalException ex) { fiscal = new { status = FiscalStatuses.Error, error = ex.Message }; }
+            }
+            return Ok(new { order.Id, order.Total, order.PaymentMethod, order.PaymentStatus, returned, fiscal,
+                fiscalSkipped = paid && !fiscalOn ? "disabled" : null });
+        }
+
+        private async Task LockOrderAsync(int id)
+        {
+            _ = await _context.Orders.FromSqlInterpolated($"SELECT * FROM orders WHERE id = {id} FOR UPDATE")
+                .Select(order => order.Id).FirstOrDefaultAsync();
+        }
+
+        // GET: api/pos/orders — кассовые заказы с начала открытой смены
+        [HttpGet("orders")]
+        public async Task<IActionResult> Today()
+        {
+            var since = await CurrentShiftStartAsync();
+            var orders = await _context.Orders.AsNoTracking().Where(o => o.Source == Source && (
+                o.CreatedAt >= since || o.PaidAt >= since || o.ClosedAt >= since || o.RefundedAt >= since
+                || (o.Status != OrderStatuses.Completed && o.Status != OrderStatuses.Delivered && o.Status != OrderStatuses.Cancelled)))
                 .OrderByDescending(o => o.CreatedAt)
                 .Take(200)
                 .Select(o => new
@@ -182,6 +350,7 @@ namespace Cafe.API.Controllers
                     o.DeliveryType,
                     o.PaymentMethod,
                     o.PaymentStatus,
+                    o.ManualDiscount,
                     o.Source,
                     o.Notes,
                     o.CreatedAt,
@@ -191,23 +360,27 @@ namespace Cafe.API.Controllers
                     sold = _context.FiscalReceipts.Any(r => r.OrderId == o.Id && r.Kind == FiscalKinds.Sell && r.Status == FiscalStatuses.Done),
                     items = o.OrderItems.Select(i => new
                     {
+                        i.DishId,
                         i.Name,
                         i.Quantity,
                         i.Price,
-                        addons = i.SelectedAddons.Select(a => new { a.AddonName, a.Quantity, a.Price })
+                        i.Weight,
+                        comment = (string?)null,
+                        addons = i.SelectedAddons.Select(a => new { a.AddonId, a.AddonName, a.Quantity, a.Price })
                     })
                 })
                 .ToListAsync();
             return Ok(orders);
         }
 
-        // GET: api/pos/summary — итоги смены за сегодня по кассе
+        // GET: api/pos/summary — итоги открытой смены по кассе
         [HttpGet("summary")]
         public async Task<IActionResult> Summary()
         {
-            var since = StartOfTodayUtc();
+            var since = await CurrentShiftStartAsync();
             var rows = await _context.Orders.AsNoTracking()
-                .Where(o => o.Source == Source && o.CreatedAt >= since && o.Status != OrderStatuses.Cancelled)
+                .Where(o => o.Source == Source && (o.CreatedAt >= since || o.PaidAt >= since || o.ClosedAt >= since)
+                    && o.Status != OrderStatuses.Cancelled && o.PaymentStatus == "paid")
                 .GroupBy(o => o.PaymentMethod)
                 .Select(g => new { Method = g.Key, Count = g.Count(), Sum = g.Sum(o => o.Total) })
                 .ToListAsync();
@@ -353,6 +526,15 @@ namespace Cafe.API.Controllers
 
         /// <summary>Начало сегодняшнего дня по Москве (UTC+3) в UTC</summary>
         public static DateTime StartOfTodayUtc() => DateTime.UtcNow.AddHours(3).Date.AddHours(-3);
+
+        private async Task<DateTime> CurrentShiftStartAsync()
+        {
+            return await _context.VenueShifts.AsNoTracking()
+                .Where(s => s.ClosedAt == null)
+                .OrderByDescending(s => s.OpenedAt)
+                .Select(s => (DateTime?)s.OpenedAt)
+                .FirstOrDefaultAsync() ?? StartOfTodayUtc();
+        }
 
         private static string Truncate(string value, int max) => value.Length <= max ? value : value[..max];
     }

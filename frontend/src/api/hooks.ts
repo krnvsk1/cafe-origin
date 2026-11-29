@@ -25,6 +25,7 @@ import type {
   RedeemPointsResponse,
   AdminGrantPointsRequest,
   RestaurantSettings,
+  ServiceModes,
 } from '../types';
 
 // ==================== DISH HOOKS ====================
@@ -493,6 +494,14 @@ export const useSaveBrand = () => {
   const queryClient = useQueryClient();
   return useMutation<unknown, Error, { name: string; tagline: string | null }>({
     mutationFn: (data) => apiClient.put('/api/settings/brand', data).then(res => res.data),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['restaurant-settings'] }),
+  });
+};
+
+export const useSaveServiceModes = () => {
+  const queryClient = useQueryClient();
+  return useMutation<unknown, Error, ServiceModes>({
+    mutationFn: (modes) => apiClient.put('/api/settings/service-modes', modes).then(res => res.data),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['restaurant-settings'] }),
   });
 };

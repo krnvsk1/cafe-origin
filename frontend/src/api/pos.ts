@@ -10,7 +10,7 @@ export interface PosOrderInput {
   customerName?: string | null;
   phone?: string | null;
   comment?: string | null;
-  sendToKitchen: boolean;
+  sendToKitchen?: boolean;
   /** Скидка (право «Скидки») */
   discountType?: 'percent' | 'amount' | null;
   discountValue?: number | null;
@@ -21,10 +21,16 @@ export interface PosOrderResult {
   total: number;
   status: string;
   paymentMethod: string;
-  change: number | null;
+  paymentStatus: string;
   customerFound: boolean;
   /** Чек на кассе АТОЛ; null — касса не подключена */
-  fiscal: FiscalReceiptResult | null;
+  fiscal?: FiscalReceiptResult | null;
+}
+
+export interface PosPaymentResult { id: number; total: number; paymentMethod: string; change: number | null; fiscal: FiscalReceiptResult | null }
+export interface PosOrderEditResult {
+  id: number; total: number; paymentMethod: string; paymentStatus: string;
+  returned: FiscalReceiptResult | null; fiscal: FiscalReceiptResult | null; fiscalSkipped?: string | null;
 }
 
 export interface PosOrder {
@@ -44,7 +50,8 @@ export interface PosOrder {
   fiscal: { kind: 'sell' | 'sellReturn'; status: 'processing' | 'done' | 'error'; error: string | null; fiscalDocumentNumber: number | null } | null;
   /** Чек прихода пробит */
   sold: boolean;
-  items: { name: string; quantity: number; price: number; addons: { addonName: string; quantity: number; price: number }[] }[];
+  manualDiscount: number;
+  items: { dishId: number; name: string; quantity: number; price: number; weight: number | null; comment: string | null; addons: { addonId: number; addonName: string; quantity: number; price: number }[] }[];
 }
 
 export interface PosSummary {
@@ -66,10 +73,33 @@ export const useCreatePosOrder = () => {
   });
 };
 
-export const usePosOrders = (all: boolean) =>
+export const useUpdatePosDraft = () => {
+  const qc = useQueryClient();
+  return useMutation<PosOrderEditResult, Error, { id: number; data: PosOrderInput; source?: 'pos' | 'online' }>({
+    mutationFn: ({ id, data, source = 'pos' }) => apiClient.put(source === 'online' ? `/api/site-orders/${id}/edit` : `/api/pos/orders/${id}`, data).then(r => r.data),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['pos'] });
+      qc.invalidateQueries({ queryKey: ['orders'] });
+      qc.invalidateQueries({ queryKey: ['waiter'] });
+    },
+  });
+};
+
+export const usePayPosOrder = () => {
+  const qc = useQueryClient();
+  return useMutation<PosPaymentResult, Error, { id: number; paymentMethod: 'cash' | 'card'; cashReceived?: number | null }>({
+    mutationFn: ({ id, ...data }) => apiClient.post(`/api/pos/orders/${id}/pay`, data).then(r => r.data),
+    onSettled: () => qc.invalidateQueries({ queryKey: ['pos'] }),
+  });
+};
+
+export const printPosPrecheck = (id: number) =>
+  apiClient.post<{ jobId: number }>(`/api/pos/orders/${id}/precheck`).then(r => r.data);
+
+export const usePosOrders = () =>
   useQuery<PosOrder[]>({
-    queryKey: ['pos', 'orders', all],
-    queryFn: () => apiClient.get('/api/pos/orders', { params: { all } }).then(r => r.data),
+    queryKey: ['pos', 'orders'],
+    queryFn: () => apiClient.get('/api/pos/orders').then(r => r.data),
     refetchInterval: 15000,
   });
 

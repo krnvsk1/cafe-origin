@@ -15,6 +15,7 @@ namespace Cafe.API.Controllers
     [ApiController]
     [Route("api/kitchen")]
     [HasPermission(Permissions.Kitchen, Permissions.Menu, Permissions.Waiter, Permissions.ChecksAll)]
+    [RequireServiceMode(ServiceModeFeature.Kitchen)]
     public class KitchenController : ControllerBase
     {
         // Заказ ко времени появляется в работе за столько минут до срока
@@ -466,6 +467,9 @@ namespace Cafe.API.Controllers
                 .Where(o => active.Contains(o.Status) && o.CreatedAt >= since)
                 // Онлайн-заказы — только оплаченные
                 .Where(o => o.PaymentMethod != "online" || o.PaymentStatus == "paid")
+                // На кухню попадают только кассовые заказы, отправленные туда при создании.
+                // Оплата не влияет на статус приготовления: неоплаченный заказ тоже готовится.
+                .Where(o => o.Source != PosController.Source || o.Status != OrderStatuses.New)
                 .Include(o => o.OrderItems)
                     .ThenInclude(i => i.SelectedAddons)
                 .OrderBy(o => o.ScheduledFor ?? o.CreatedAt)

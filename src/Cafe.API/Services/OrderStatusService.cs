@@ -74,6 +74,13 @@ namespace Cafe.API.Services
             if (oldStatus == newStatus)
                 return true;
 
+            // Оплата сайта/кассы фиксируется отдельно от статуса выдачи. Столовый
+            // сценарий официанта сохраняет возможность отметить заказ выполненным до расчёта.
+            if (newStatus == OrderStatuses.Completed
+                && (order.Source == "online" || order.Source == "pos")
+                && order.PaymentStatus != "paid")
+                return false;
+
             order.Status = newStatus;
 
             if (newStatus == OrderStatuses.OnTheWay && order.PickedUpAt == null)
@@ -197,6 +204,7 @@ namespace Cafe.API.Services
             if (refunded)
             {
                 order.PaymentStatus = "refunded";
+                order.RefundedAt = DateTime.UtcNow;
                 _logger.LogInformation("💸 Возврат оплаты по заказу #{OrderId}", order.Id);
             }
             else

@@ -289,6 +289,7 @@ builder.Services.AddHostedService<Cafe.API.Services.Edo.SbisSyncWorker>();
 builder.Services.AddSingleton<Cafe.API.Services.BrandSettingsProvider>();
 builder.Services.AddSingleton<Cafe.API.Services.Printing.PrintSettingsProvider>();
 builder.Services.AddScoped<Cafe.API.Services.Printing.PrintService>();
+builder.Services.AddScoped<Cafe.API.Services.Printing.OrderPrecheckService>();
 builder.Services.AddHostedService<Cafe.API.Services.Printing.NetworkPrintWorker>();
 builder.Services.AddHostedService<Cafe.API.Services.Fiscal.FiscalReconcileWorker>();
 

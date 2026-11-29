@@ -4,6 +4,7 @@ using Cafe.API.Authorization;
 using Cafe.API.Data;
 using Cafe.API.Extensions;
 using Cafe.API.Models;
+using Cafe.API.Services;
 using Cafe.API.Services.Fiscal;
 
 namespace Cafe.API.Controllers
@@ -141,15 +142,19 @@ namespace Cafe.API.Controllers
         // POST: api/fiscal/orders/{id}/sell — пробить (или повторить) чек прихода
         [HttpPost("orders/{id:int}/sell")]
         [HasPermission(Permissions.Pos)]
+        [RequireServiceMode(ServiceModeFeature.Pos)]
         public Task<IActionResult> Sell(int id) => Print(id, FiscalKinds.Sell);
 
         // POST: api/fiscal/orders/{id}/return — чек возврата прихода
         [HttpPost("orders/{id:int}/return")]
         [HasPermission(Permissions.Pos)]
+        [RequireServiceMode(ServiceModeFeature.Pos)]
         public Task<IActionResult> Return(int id) => Print(id, FiscalKinds.Return);
 
         private async Task<IActionResult> Print(int id, string kind)
         {
+            if (kind == FiscalKinds.Sell && !await _context.Orders.AnyAsync(o => o.Id == id && o.PaymentStatus == "paid"))
+                return BadRequest(new { message = "Фискальный чек можно пробить только после оплаты" });
             try
             {
                 var r = await _fiscal.PrintAsync(id, kind, User.GetUserId(), HttpContext.RequestAborted);

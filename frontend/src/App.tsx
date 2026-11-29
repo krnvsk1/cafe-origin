@@ -98,6 +98,7 @@ import FinancePage from './pages/finance/FinancePage';
 import { P, useCan } from './auth/permissions';
 import { apiClient } from './api/client';
 import { useIsFullscreen, useIsWidePage } from './hooks/useFullscreen';
+import { useRestaurantSettings } from './api/hooks';
 import ControlCenter, { type ControlLink } from './components/ControlCenter';
 
 const queryClient = new QueryClient({
@@ -164,6 +165,7 @@ function App() {
   const { isAuthenticated, logout } = useAuthStore();
   const setUser = useAuthStore((state) => state.setUser);
   const can = useCan();
+  const { data: restaurantSettings } = useRestaurantSettings();
   const user = useAuthStore((state) => state.user);
   const clearCart = useCartStore((state) => state.clearCart);
   const resetCustomerData = useOrderFlowStore((state) => state.resetCustomerData);
@@ -273,7 +275,12 @@ function App() {
     { text: 'Состояние системы', icon: <SystemIcon />, path: '/admin/system', perms: [P.Settings], group: 'Команда', hint: 'Сервер, база, фоновые задачи, ошибки' },
     { text: 'Роли и доступы', icon: <RolesIcon />, path: '/admin/roles', perms: [P.Roles], group: 'Команда', hint: 'Что доступно каждой роли' },
   ] as (ControlLink & { perms: string[] })[])
-    .filter(link => isAuthenticated && can(...link.perms));
+    .filter(link => isAuthenticated && can(...link.perms) && (
+      (link.path !== '/pos' || restaurantSettings?.serviceModes?.posEnabled !== false) &&
+      (link.path !== '/waiter' || restaurantSettings?.serviceModes?.waiterEnabled !== false) &&
+      (link.path !== '/kitchen' || restaurantSettings?.serviceModes?.kitchenEnabled !== false) &&
+      (!['/admin/floor', '/admin/voids'].includes(link.path) || restaurantSettings?.serviceModes?.waiterEnabled !== false)
+    ));
 
   const getMenuItems = () => {
     const items: { text: string; icon: React.ReactNode; path: string }[] = [
@@ -286,8 +293,7 @@ function App() {
   };
 
   return (
-    <QueryClientProvider client={queryClient}>
-      <ThemeProvider theme={theme}>
+    <ThemeProvider theme={theme}>
         <CssBaseline />
         <BrandTitle />
         <Router>
@@ -458,15 +464,15 @@ function App() {
                 {/* Разделы управления — только при наличии прав */}
                 {can(P.Dashboard) && <Route path="/admin/dashboard" element={<DashboardPage />} />}
                 {can(P.Analytics) && <Route path="/admin/analytics" element={<AnalyticsPage />} />}
-                {can(P.Pos) && <Route path="/pos" element={<PosPage />} />}
-                {can(P.Waiter, P.ChecksAll) && <Route path="/waiter" element={<WaiterPage />} />}
-                {can(P.Waiter, P.ChecksAll) && <Route path="/waiter/:checkId" element={<WaiterPage />} />}
+                {can(P.Pos) && restaurantSettings?.serviceModes?.posEnabled !== false && <Route path="/pos" element={<PosPage />} />}
+                {can(P.Waiter, P.ChecksAll) && restaurantSettings?.serviceModes?.waiterEnabled !== false && <Route path="/waiter" element={<WaiterPage />} />}
+                {can(P.Waiter, P.ChecksAll) && restaurantSettings?.serviceModes?.waiterEnabled !== false && <Route path="/waiter/:checkId" element={<WaiterPage />} />}
                 {can(P.Shift, P.ChecksAll) && <Route path="/admin/shifts" element={<ShiftsPage />} />}
                 {can(P.Banquets) && <Route path="/admin/banquets" element={<BanquetsPage />} />}
                 {can(P.Banquets) && <Route path="/admin/banquets/:id" element={<BanquetsPage />} />}
-                {can(P.Voids) && <Route path="/admin/voids" element={<VoidsPage />} />}
-                {can(P.TablesManage) && <Route path="/admin/floor" element={<FloorEditorPage />} />}
-                {can(P.Kitchen) && <Route path="/kitchen" element={<KitchenPage />} />}
+                {can(P.Voids) && restaurantSettings?.serviceModes?.waiterEnabled !== false && <Route path="/admin/voids" element={<VoidsPage />} />}
+                {can(P.TablesManage) && restaurantSettings?.serviceModes?.waiterEnabled !== false && <Route path="/admin/floor" element={<FloorEditorPage />} />}
+                {can(P.Kitchen) && restaurantSettings?.serviceModes?.kitchenEnabled !== false && <Route path="/kitchen" element={<KitchenPage />} />}
                 {can(P.Haccp, P.HaccpManage) && <Route path="/haccp" element={<HaccpPage />} />}
                 {can(P.Haccp, P.HaccpManage) && <Route path="/haccp/:section" element={<HaccpPage />} />}
                 {can(P.Haccp, P.HaccpManage) && <Route path="/haccp/:section/:key" element={<HaccpPage />} />}
@@ -542,9 +548,14 @@ function App() {
             )}
           </Box>
         </Router>
-      </ThemeProvider>
-    </QueryClientProvider>
+    </ThemeProvider>
   );
 }
 
-export default App;
+const AppWithProviders: React.FC = () => (
+  <QueryClientProvider client={queryClient}>
+    <App />
+  </QueryClientProvider>
+);
+
+export default AppWithProviders;

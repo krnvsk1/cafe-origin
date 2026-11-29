@@ -1,6 +1,6 @@
 import * as React from 'react';
-import { Box, Typography, Button, CircularProgress, TextField, Alert } from '@mui/material';
-import { useRestaurantSettings, useSaveBrand } from '../api/hooks';
+import { Box, Typography, Button, CircularProgress, TextField, Alert, FormControlLabel, Switch } from '@mui/material';
+import { useRestaurantSettings, useSaveBrand, useSaveServiceModes } from '../api/hooks';
 import { apiError } from '../api/inventory';
 import { useLocation } from 'react-router-dom';
 import {
@@ -24,6 +24,7 @@ import PrinterSettingsDialog from './inventory/PrinterSettingsDialog';
 import PrecheckLayoutDialog from './inventory/PrecheckLayoutDialog';
 import { usePrintingState, agentOnline } from '../api/printing';
 import { TitleWithHint } from '../components/Hint';
+import type { ServiceModes } from '../types';
 
 type Status = 'ok' | 'error' | 'off';
 
@@ -109,6 +110,41 @@ const BrandCard: React.FC = () => {
   );
 };
 
+const ServiceModesCard: React.FC = () => {
+  const { data } = useRestaurantSettings();
+  const save = useSaveServiceModes();
+  const [modes, setModes] = React.useState<ServiceModes>({ posEnabled: true, waiterEnabled: true, kitchenEnabled: true });
+  const [message, setMessage] = React.useState<{ ok: boolean; text: string } | null>(null);
+
+  React.useEffect(() => { if (data?.serviceModes) setModes(data.serviceModes); }, [data?.serviceModes]);
+  const toggle = (key: keyof ServiceModes) => (event: React.ChangeEvent<HTMLInputElement>) =>
+    setModes(current => ({ ...current, [key]: event.target.checked }));
+  const submit = async () => {
+    setMessage(null);
+    try {
+      await save.mutateAsync(modes);
+      setMessage({ ok: true, text: 'Режимы обслуживания сохранены' });
+    } catch (e) { setMessage({ ok: false, text: apiError(e) }); }
+  };
+
+  return (
+    <Panel>
+      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.25 }}>
+        <Box>
+          <Typography sx={{ fontWeight: 800, fontSize: '1.15rem' }}>Режим работы заведения</Typography>
+          <Typography variant="body2" color="text.secondary">Выберите рабочие экраны. Старые заказы и счета останутся в истории.</Typography>
+        </Box>
+        <FormControlLabel control={<Switch checked={modes.posEnabled} onChange={toggle('posEnabled')} />} label="Касса — заказы и оплата у стойки" />
+        <FormControlLabel control={<Switch checked={modes.waiterEnabled} onChange={toggle('waiterEnabled')} />} label="Официанты — столы и открытые счета" />
+        <FormControlLabel control={<Switch checked={modes.kitchenEnabled} onChange={toggle('kitchenEnabled')} />} label="Кухня — экран приготовления" />
+        {!modes.kitchenEnabled && <Typography variant="body2" color="text.secondary">Заказы официантов будут отмечаться готовыми, а предчеки печататься автоматически.</Typography>}
+        <Box><Button variant="contained" color="secondary" onClick={submit} disabled={save.isPending || (!modes.posEnabled && !modes.waiterEnabled)}>Сохранить режимы</Button></Box>
+        {message && <Alert severity={message.ok ? 'success' : 'error'} onClose={() => setMessage(null)}>{message.text}</Alert>}
+      </Box>
+    </Panel>
+  );
+};
+
 /** Настройка интеграций: ЕГАИС, Честный знак, СБИС — подключение и статус в одном месте */
 const IntegrationsPage: React.FC = () => {
   const location = useLocation();
@@ -152,6 +188,7 @@ const IntegrationsPage: React.FC = () => {
       </Box>
 
       <BrandCard />
+      <ServiceModesCard />
 
       <Card
         id="egais"

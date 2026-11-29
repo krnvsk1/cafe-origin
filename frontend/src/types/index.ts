@@ -385,4 +385,11 @@ export interface Dish {
     /** Название заведения (задаётся в «Настройке интеграций») */
     brandName: string;
     brandTagline: string | null;
+    serviceModes: ServiceModes;
+  }
+
+  export interface ServiceModes {
+    posEnabled: boolean;
+    waiterEnabled: boolean;
+    kitchenEnabled: boolean;
   }

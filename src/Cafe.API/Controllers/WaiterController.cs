@@ -17,6 +17,7 @@ namespace Cafe.API.Controllers
     [ApiController]
     [Route("api/waiter")]
     [HasPermission(Permissions.Waiter, Permissions.TablesManage, Permissions.ChecksAll)]
+    [RequireServiceMode(ServiceModeFeature.Waiter)]
     public class WaiterController : ControllerBase
     {
         public const string Source = "waiter";
@@ -164,6 +165,7 @@ namespace Cafe.API.Controllers
         {
             var me = User.GetUserId();
             var all = await SeesAllAsync();
+            var kitchenEnabled = (await ServiceModesProvider.GetAsync(_context)).KitchenEnabled;
             var tables = await TablesAsync(onlyActive: true);
             var open = await _context.TableChecks.AsNoTracking().Where(c => c.Status == CheckStatuses.Open).OrderBy(c => c.OpenedAt).ToListAsync();
             var waiterNames = await NamesAsync(open.Select(c => c.WaiterId));
@@ -189,8 +191,8 @@ namespace Cafe.API.Controllers
                         isMine = c.WaiterId == me,
                         total = Net(c, mine.Sum(l => LineTotal(l.Item))),
                         // Есть готовые, но не отданные блюда — пора нести
-                        ready = mine.Count(l => l.Order.Status == OrderStatuses.Ready),
-                        cooking = mine.Select(l => l.Order).Distinct().Count(o => o.Status is OrderStatuses.New or OrderStatuses.Accepted or OrderStatuses.Preparing)
+                        ready = mine.Count(l => !kitchenEnabled || l.Order.Status == OrderStatuses.Ready),
+                        cooking = kitchenEnabled ? mine.Select(l => l.Order).Distinct().Count(o => o.Status is OrderStatuses.New or OrderStatuses.Accepted or OrderStatuses.Preparing) : 0
                     };
                 })
             }));
@@ -296,11 +298,12 @@ namespace Cafe.API.Controllers
             if (c == null) return NotFound(new { message = "Счёт не найден" });
             if (await DenyAsync(c) is { } deny) return deny;
             var waiter = (await NamesAsync(new[] { c.WaiterId })).GetValueOrDefault(c.WaiterId ?? 0);
+            var kitchenEnabled = (await ServiceModesProvider.GetAsync(_context)).KitchenEnabled;
             var lines = await LinesAsync(new List<int> { id });
             var itemIds = lines.Select(l => l.Item.Id).ToList();
             var states = await _context.OrderItemKitchenStates.AsNoTracking().Where(x => itemIds.Contains(x.OrderItemId)).ToDictionaryAsync(x => x.OrderItemId);
             var active = lines.Where(l => l.Order.Status != OrderStatuses.Cancelled).ToList();
-            int Ready(CheckLine l) => l.Order.Status is OrderStatuses.Ready or OrderStatuses.Completed
+            int Ready(CheckLine l) => !kitchenEnabled || l.Order.Status is OrderStatuses.Ready or OrderStatuses.Completed
                 ? l.Item.Quantity : Math.Min(l.Item.Quantity, states.GetValueOrDefault(l.Item.Id)?.ReadyQuantity ?? 0);
             // Статус каждого блюда — по его кухне: горячая уже готова, а мангал ещё только принял
             var stationList = await _context.KitchenStations.AsNoTracking().OrderBy(s => s.SortOrder).ThenBy(s => s.Id).ToListAsync();
@@ -314,6 +317,7 @@ namespace Cafe.API.Controllers
             {
                 if (l.Order.Status == OrderStatuses.Cancelled) return OrderStatuses.Cancelled;
                 if (Served(l) >= l.Item.Quantity) return "Отдано";
+                if (!kitchenEnabled) return OrderStatuses.Ready;
                 var ready = Ready(l);
                 var st = itemStation.GetValueOrDefault(l.Item.DishId, defStation);
                 return KitchenFlow.Effective(stationMarks.GetValueOrDefault((l.Order.Id, st)), l.Order.Status, l.Item.Quantity, ready, marked.Contains(l.Order.Id));
@@ -468,25 +472,29 @@ namespace Cafe.API.Controllers
             if (c == null) return NotFound(new { message = "Счёт не найден" });
             if (await DenyAsync(c) is { } deny) return deny;
             if (c.Status != CheckStatuses.Open) return BadRequest(new { message = "Счёт уже закрыт" });
+            try { return Ok(new { jobId = await EnqueuePrecheckAsync(c) }); }
+            catch (InvalidOperationException ex) { return BadRequest(new { message = ex.Message }); }
+        }
+
+        private async Task<int> EnqueuePrecheckAsync(TableCheck check)
+        {
             var settings = await _print.SettingsAsync();
-            if (!settings.Enabled) return BadRequest(new { message = "Принтер счетов не настроен — включите его в «Настройке интеграций» → «Принтер счетов»" });
-
-            var lines = PrecheckLines(await LinesAsync(new List<int> { id }));
-            if (lines.Count == 0) return BadRequest(new { message = "В счёте нет блюд" });
-            var waiter = (await NamesAsync(new[] { c.WaiterId })).GetValueOrDefault(c.WaiterId ?? 0);
-            var label = string.IsNullOrWhiteSpace(c.Label) ? $"счёт №{c.Id}" : c.Label!;
+            if (!settings.Enabled) throw new InvalidOperationException("Принтер счетов не настроен — включите его в «Настройке интеграций» → «Принтер счетов»");
+            var lines = PrecheckLines(await LinesAsync(new List<int> { check.Id }));
+            if (lines.Count == 0) throw new InvalidOperationException("В счёте нет блюд");
+            var waiter = (await NamesAsync(new[] { check.WaiterId })).GetValueOrDefault(check.WaiterId ?? 0);
+            var label = string.IsNullOrWhiteSpace(check.Label) ? $"счёт №{check.Id}" : check.Label!;
             var full = lines.Sum(l => l.Amount);
-            var disc = DiscountOf(c, full);
-            var data = new PrecheckData((await _brand.GetAsync()).DisplayName, c.Table!.Name, label, waiter, c.Guests,
-                c.OpenedAt, DateTime.UtcNow, lines, settings.Footer,
-                Adjustments: disc > 0 ? new[] { new PrecheckAdjustment(DiscountLabel(c.DiscountType, c.DiscountValue), -disc) } : null);
-            var job = await _print.EnqueueAsync("precheck", c.Id, $"Счёт: стол {c.Table.Name}", PrintService.Precheck(settings, data), User.GetUserId());
-
-            c.PrintedAt = DateTime.UtcNow;
-            c.PrintedTotal = full - disc;
+            var discount = DiscountOf(check, full);
+            var data = new PrecheckData((await _brand.GetAsync()).DisplayName, check.Table!.Name, label, waiter, check.Guests,
+                check.OpenedAt, DateTime.UtcNow, lines, settings.Footer,
+                Adjustments: discount > 0 ? new[] { new PrecheckAdjustment(DiscountLabel(check.DiscountType, check.DiscountValue), -discount) } : null);
+            var job = await _print.EnqueueAsync("precheck", check.Id, $"Счёт: стол {check.Table.Name}", PrintService.Precheck(settings, data), User.GetUserId());
+            check.PrintedAt = DateTime.UtcNow;
+            check.PrintedTotal = full - discount;
             await _context.SaveChangesAsync();
-            _logger.LogInformation("🖨 Счёт #{CheckId} (стол {Table}) отправлен на печать: {Total} ₽", c.Id, c.Table.Name, c.PrintedTotal);
-            return Ok(new { jobId = job.Id });
+            _logger.LogInformation("🖨 Счёт #{CheckId} (стол {Table}) отправлен на печать: {Total} ₽", check.Id, check.Table.Name, check.PrintedTotal);
+            return job.Id;
         }
 
         // GET: api/waiter/print-jobs/{id} — напечатался ли счёт
@@ -518,6 +526,7 @@ namespace Cafe.API.Controllers
 
             var (items, total, error) = await PosController.BuildItemsAsync(_context, r.Items, SalesChannels.DineIn);
             if (error != null) return BadRequest(new { message = error });
+            var modes = await ServiceModesProvider.GetAsync(_context);
 
             var waiterId = User.GetUserId();
             var waiterName = (await NamesAsync(new[] { waiterId })).GetValueOrDefault(waiterId ?? 0);
@@ -541,9 +550,17 @@ namespace Cafe.API.Controllers
             foreach (var item in items!) order.OrderItems.Add(item);
             _context.Orders.Add(order);
             await _context.SaveChangesAsync();
+            if (!modes.KitchenEnabled)
+                await _statusService.ChangeStatusAsync(order, OrderStatuses.Ready);
             _events.Publish(new OrderEvent("created", order.Id, null, order.Status, null, DateTime.UtcNow));
             _logger.LogInformation("🍽 Официант {Waiter}: стол {Table}, заказ #{OrderId} на {Total} ₽", waiterName, c.Table.Name, order.Id, total);
-            return Ok(new { order.Id, order.Total });
+            object? precheck = null;
+            if (!modes.KitchenEnabled)
+            {
+                try { precheck = await EnqueuePrecheckAsync(c); }
+                catch (Exception ex) { _logger.LogError(ex, "Не удалось автоматически напечатать счёт для гостя по столу {TableId}", c.TableId); }
+            }
+            return Ok(new { order.Id, order.Total, precheck });
         }
 
         // POST: api/waiter/checks/{id}/orders/{orderId}/cancel — отменить подачу целиком, пока кухня её не приняла

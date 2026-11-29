@@ -9,6 +9,7 @@ using Cafe.API.Services;
 using Microsoft.Extensions.Options;
 using Cafe.API.Authorization;
 using Cafe.API.Extensions;
+using Cafe.API.Services.Printing;
 
 namespace Cafe.API.Controllers
 {
@@ -23,6 +24,7 @@ namespace Cafe.API.Controllers
         private readonly IOrderEventBus _events;
         private readonly IPaymentService _payments;
         private readonly IPermissionService _permissions;
+        private readonly OrderPrecheckService _prechecks;
 
         public OrdersController(
             ApplicationDbContext context,
@@ -31,10 +33,12 @@ namespace Cafe.API.Controllers
             IOrderStatusService statusService,
             IOrderEventBus events,
             IPaymentService payments,
-            IPermissionService permissions)
+            IPermissionService permissions,
+            OrderPrecheckService prechecks)
         {
             _payments = payments;
             _permissions = permissions;
+            _prechecks = prechecks;
             _context = context;
             _logger = logger;
             _restaurant = restaurant.Value;
@@ -98,7 +102,7 @@ namespace Cafe.API.Controllers
                 }
 
                 var orders = await _context.Orders
-                    .Where(o => o.UserId == userId)
+                    .Where(o => o.UserId == userId && (o.Source != PosController.Source || o.PaymentStatus == "paid"))
                     .Include(o => o.OrderItems)
                         .ThenInclude(oi => oi.SelectedAddons)
                     .OrderByDescending(o => o.CreatedAt)
@@ -146,6 +150,8 @@ namespace Cafe.API.Controllers
         {
             if (User.IsStaff())
                 return true;
+            if (order.Source == PosController.Source && order.PaymentStatus != "paid")
+                return false;
 
             var currentUserIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
             if (int.TryParse(currentUserIdClaim, out var currentUserId) && order.UserId == currentUserId)
@@ -551,6 +557,13 @@ namespace Cafe.API.Controllers
                 await _context.SaveChangesAsync();
                 await dbTransaction.CommitAsync();
 
+                if (!(await ServiceModesProvider.GetAsync(_context)).KitchenEnabled && paymentMethod != "online")
+                {
+                    // Без кухни неоплаченный заказ с сайта остаётся новым до приёма оплаты.
+                    try { await _prechecks.EnqueueOnceAsync(newOrder.Id, User.GetUserId()); }
+                    catch (Exception ex) { _logger.LogError(ex, "Не удалось автоматически напечатать предчек заказа с сайта #{OrderId}", newOrder.Id); }
+                }
+
                 _logger.LogInformation("✅ Заказ создан с ID: {OrderId}, клиент: {CustomerName}, итого: {Total} (скидка промо: {PromoDiscount}, баллы: {PointsDiscount})", 
                     newOrder.Id, newOrder.CustomerName, newOrder.Total, discountAmount, pointsDiscount);
 
@@ -647,6 +660,8 @@ namespace Cafe.API.Controllers
                 if (order == null)
                     return NotFound(new { Message = $"Заказ с ID {id} не найден" });
 
+                if (order.Source == PosController.Source && request.Total > 0)
+                    return Conflict(new { message = "Сумма кассового заказа пересчитывается только из состава позиций" });
                 if (request.Total > 0)
                     order.Total = request.Total;
 
@@ -664,6 +679,10 @@ namespace Cafe.API.Controllers
 
                 if (!string.IsNullOrEmpty(request.Status) && request.Status != order.Status)
                 {
+                    if (order.Source == PosController.Source && request.Status == OrderStatuses.Completed && order.PaymentStatus != "paid")
+                        return Conflict(new { message = "Нельзя выдать заказ до оплаты" });
+                    if (order.Source == SiteOrdersController.Source && request.Status == OrderStatuses.Completed && order.PaymentStatus != "paid")
+                        return Conflict(new { message = "Нельзя выдать заказ до оплаты" });
                     // Сохраняет и остальные изменённые поля, начисляет баллы, публикует событие
                     if (!await _statusService.ChangeStatusAsync(order, request.Status))
                         return BadRequest(new { Message = $"Неизвестный статус: {request.Status}" });
@@ -694,6 +713,8 @@ namespace Cafe.API.Controllers
                 var order = await _context.Orders.FindAsync(id);
                 if (order == null)
                     return NotFound(new { Message = $"Заказ с ID {id} не найден" });
+                if (order.Source == PosController.Source)
+                    return Conflict(new { message = "Кассовый заказ нельзя удалить из истории — отмените его и при необходимости оформите возврат" });
 
                 _context.Orders.Remove(order);
                 
@@ -730,6 +751,9 @@ namespace Cafe.API.Controllers
                 var refundedChecks = refunds.Checks.ToList();
                 var valid = _context.Orders.Where(o => o.Status != OrderStatuses.Cancelled
                     && (o.PaymentMethod != "online" || o.PaymentStatus == "paid" || o.PaymentStatus == "refunded")
+                    && (o.Source != PosController.Source || o.PaymentStatus == "paid")
+                    && (o.Source != SiteOrdersController.Source || o.PaymentStatus == "paid")
+                    && (o.PaymentMethod != WaiterController.PayLater || o.PaymentStatus == "paid")
                     && o.PaymentMethod != CheckPayments.LegacyStaff && o.Source != BanquetService.Source
                     && !refundedOrders.Contains(o.Id) && (o.CheckId == null || !refundedChecks.Contains(o.CheckId.Value)));
                 var inPeriod = valid.Where(o => o.CreatedAt >= fromUtc && o.CreatedAt < toUtc);
@@ -795,6 +819,12 @@ namespace Cafe.API.Controllers
 
                 if (string.IsNullOrEmpty(request.Status))
                     return BadRequest(new { Message = "Укажите статус" });
+                if (order.Source == PosController.Source && request.Status == OrderStatuses.Completed && order.PaymentStatus != "paid")
+                    return Conflict(new { message = "Нельзя выдать заказ до оплаты" });
+                if (order.Source == SiteOrdersController.Source && request.Status == OrderStatuses.Completed && order.PaymentStatus != "paid")
+                    return Conflict(new { message = "Нельзя выдать заказ до оплаты" });
+                if (order.Source == PosController.Source && !(await ServiceModesProvider.GetAsync(_context)).PosEnabled)
+                    return NotFound(new { message = "Режим кассы отключён в настройках заведения" });
 
                 // Отменить заказ может только тот, кто управляет заказами или кассой — не кухня и не курьер
                 if (request.Status == OrderStatuses.Cancelled && order.Status != OrderStatuses.Cancelled)

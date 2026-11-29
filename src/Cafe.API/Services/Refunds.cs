@@ -28,14 +28,28 @@ namespace Cafe.API.Services
                 .Select(r => new { r.CheckId, r.OrderId, r.Kind, r.Total, r.CreatedAt, r.PaymentMethod })
                 .ToListAsync(ct);
             var result = new Refunds();
+            var orderIds = rows.Where(r => r.OrderId != null).Select(r => r.OrderId!.Value).Distinct().ToList();
+            var orderStates = await db.Orders.AsNoTracking().Where(o => orderIds.Contains(o.Id))
+                .Select(o => new { o.Id, o.Status, o.PaymentStatus }).ToDictionaryAsync(o => o.Id, ct);
             foreach (var g in rows.GroupBy(r => r.CheckId != null ? (Check: r.CheckId, Order: (int?)null) : (Check: (int?)null, Order: r.OrderId)))
             {
                 var sells = g.Count(r => r.Kind == FiscalKinds.Sell);
                 var returns = g.Where(r => r.Kind == FiscalKinds.Return).OrderBy(r => r.CreatedAt).ToList();
                 if (returns.Count == 0 || returns.Count < sells) continue;
+                // При смене способа оплаты возвращается старый фискальный чек, затем проводится новый.
+                // Такая операция не означает возврат заказа, пока он остаётся оплаченным.
+                if (g.Key.Order is int paidOrderId && orderStates.TryGetValue(paidOrderId, out var state)
+                    && state.PaymentStatus == "paid" && state.Status != OrderStatuses.Cancelled) continue;
                 var last = returns[^1];
                 if (g.Key.Check is int c) result.Checks.Add(c); else if (g.Key.Order is int o) result.Orders.Add(o);
                 result.Entries.Add(new RefundEntry(g.Key.Check, g.Key.Order, last.CreatedAt, last.Total, last.PaymentMethod));
+            }
+            var manualRefunds = await db.Orders.AsNoTracking().Where(o => o.RefundedAt != null)
+                .Select(o => new { o.Id, At = o.RefundedAt!.Value, o.Total, o.PaymentMethod }).ToListAsync(ct);
+            foreach (var refund in manualRefunds)
+            {
+                if (!result.Orders.Add(refund.Id)) continue;
+                result.Entries.Add(new RefundEntry(null, refund.Id, refund.At, refund.Total, refund.PaymentMethod));
             }
             return result;
         }

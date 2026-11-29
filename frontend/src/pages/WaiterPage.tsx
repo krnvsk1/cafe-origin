@@ -382,9 +382,11 @@ const VenueReportView: React.FC = () => {
       <Typography sx={{ fontWeight: bold ? 800 : 600, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{money(value)}</Typography>
     </Box>
   );
+  const pos = r.pos ?? { orders: 0, open: 0, cash: 0, card: 0, refunds: 0 };
   const parts = [
     r.hall.checks ? `зал: ${r.hall.checks} сч.` : '',
     r.site.orders ? `сайт: ${r.site.orders} зак.` : '',
+    pos.orders ? `касса: ${pos.orders} чек.` : '',
     r.banquets.payments ? `банкеты: ${r.banquets.payments} опл.` : '',
   ].filter(Boolean).join(' · ');
   return (
@@ -399,8 +401,12 @@ const VenueReportView: React.FC = () => {
       <Row label="Выручка" value={r.totals.revenue} bold />
       <Divider sx={{ my: 0.75 }} />
       {r.totals.refunds > 0 && <Row label="Возвраты" value={r.totals.refunds} muted />}
-      {r.hall.open > 0 && (
-        <Alert severity="warning" sx={{ mt: 1.5 }}>Открытых счетов: {r.hall.open} на {money(r.hall.openTotal)} — их нужно закрыть или отменить.</Alert>
+      {(r.hall.open > 0 || pos.open > 0) && (
+        <Alert severity="warning" sx={{ mt: 1.5 }}>
+          {r.hall.open > 0 && <>Открытых счетов: {r.hall.open} на {money(r.hall.openTotal)}. </>}
+          {pos.open > 0 && <>Неоплаченных предчеков кассы: {pos.open}. </>}
+          Закройте или отмените незавершённые чеки.
+        </Alert>
       )}
       <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
         Сверьте наличные в кассе и безнал по терминалу с этими суммами.
@@ -643,6 +649,8 @@ const CheckView: React.FC<{ id: number }> = ({ id }) => {
   const [toast, setToast] = React.useState('');
   const [voiding, setVoiding] = React.useState<CheckItem | null>(null);
   const [weighing, setWeighing] = React.useState<CheckItem | null>(null);
+  const [roundToCancel, setRoundToCancel] = React.useState<{ checkId: number; orderId: number } | null>(null);
+  const [confirmCancelCheck, setConfirmCancelCheck] = React.useState(false);
   const setItemWeight = useSetItemWeight();
   const printCheck = usePrintCheck();
   const [printing, setPrinting] = React.useState(false);
@@ -905,7 +913,7 @@ const CheckView: React.FC<{ id: number }> = ({ id }) => {
             ))}
             {o.notes && <Typography variant="body2" color="text.secondary" sx={{ fontStyle: 'italic', mt: 0.5 }}>«{o.notes}»</Typography>}
             {isOpen && o.status === 'Новый' && (
-              <Button size="small" color="error" onClick={() => cancelRound.mutate({ checkId: check.id, orderId: o.id })} disabled={cancelRound.isPending} sx={{ mt: 0.5 }}>
+              <Button size="small" color="error" onClick={() => setRoundToCancel({ checkId: check.id, orderId: o.id })} disabled={cancelRound.isPending} sx={{ mt: 0.5 }}>
                 Отменить подачу
               </Button>
             )}
@@ -936,7 +944,7 @@ const CheckView: React.FC<{ id: number }> = ({ id }) => {
           ) : active.length > 0 ? (
             <Button fullWidth variant="outlined" size="large" onClick={() => { setErr(''); setCash(''); setClosing(true); }}>Закрыть счёт</Button>
           ) : (
-            <Button variant="text" color="error" onClick={async () => { try { await cancelCheck.mutateAsync(check.id); goBack(); } catch (e) { setErr(apiError(e)); } }}>
+            <Button variant="text" color="error" onClick={() => setConfirmCancelCheck(true)}>
               Отменить
             </Button>
           )}
@@ -956,6 +964,29 @@ const CheckView: React.FC<{ id: number }> = ({ id }) => {
         onClose={() => setDialog(null)}
         onSave={(type, value) => checkDiscount.mutateAsync({ checkId: check.id, type, value }).then(() => setToast(value ? 'Скидка применена' : 'Скидка убрана'))} />
       {dialog === 'assign' && <AssignDialog check={check} onClose={() => setDialog(null)} onDone={name => { setDialog(null); setToast(`Счёт передан: ${name}`); }} />}
+      <Dialog open={!!roundToCancel} onClose={() => !cancelRound.isPending && setRoundToCancel(null)} maxWidth="xs" fullWidth>
+        <DialogTitle>Отменить подачу?</DialogTitle>
+        <DialogContent><Typography color="text.secondary">Заказ будет отменён. Если кухня уже начала готовить, списание продуктов может потребовать отдельного решения.</Typography></DialogContent>
+        <DialogActions sx={{ px: 3, pb: 3 }}>
+          <Button onClick={() => setRoundToCancel(null)} disabled={cancelRound.isPending}>Назад</Button>
+          <Button color="error" variant="contained" disabled={cancelRound.isPending} onClick={async () => {
+            if (!roundToCancel) return;
+            try { await cancelRound.mutateAsync(roundToCancel); setRoundToCancel(null); setToast('Подача отменена'); }
+            catch (e) { setErr(apiError(e)); }
+          }}>Подтвердить отмену</Button>
+        </DialogActions>
+      </Dialog>
+      <Dialog open={confirmCancelCheck} onClose={() => !cancelCheck.isPending && setConfirmCancelCheck(false)} maxWidth="xs" fullWidth>
+        <DialogTitle>Отменить счёт?</DialogTitle>
+        <DialogContent><Typography color="text.secondary">Это действие отменит счёт стола. Продолжить?</Typography></DialogContent>
+        <DialogActions sx={{ px: 3, pb: 3 }}>
+          <Button onClick={() => setConfirmCancelCheck(false)} disabled={cancelCheck.isPending}>Назад</Button>
+          <Button color="error" variant="contained" disabled={cancelCheck.isPending} onClick={async () => {
+            try { await cancelCheck.mutateAsync(check.id); setConfirmCancelCheck(false); goBack(); }
+            catch (e) { setErr(apiError(e)); }
+          }}>Отменить счёт</Button>
+        </DialogActions>
+      </Dialog>
       <WeightEditDialog item={weighing} onClose={() => setWeighing(null)}
         onSave={grams => setItemWeight.mutateAsync({ itemId: weighing!.id, grams }).then(() => setToast('Вес изменён, сумма пересчитана'))} />
       {voiding && <VoidDialog item={voiding} onClose={() => setVoiding(null)} onDone={needsKitchen => {

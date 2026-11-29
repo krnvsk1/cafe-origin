@@ -1,23 +1,24 @@
 import * as React from 'react';
 import {
-  Box, Typography, Button, TextField, InputAdornment, ToggleButtonGroup, ToggleButton, IconButton, Chip,
-  CircularProgress, Alert, Dialog, DialogContent, DialogActions, Switch, FormControlLabel, Drawer, Collapse,
+  Box, Typography, Button, ButtonBase, TextField, ToggleButtonGroup, ToggleButton, IconButton, Chip,
+  CircularProgress, Alert, Dialog, DialogContent, DialogActions, Switch, FormControlLabel, Drawer, Collapse, Badge,
   useMediaQuery, useTheme, Snackbar, Menu, MenuItem, Checkbox,
 } from '@mui/material';
 import {
-  Search as SearchIcon, Add as AddIcon, Remove as RemoveIcon, DeleteOutline as DeleteIcon,
+  Add as AddIcon, Remove as RemoveIcon, DeleteOutline as DeleteIcon,
   ReceiptLongOutlined as ReceiptIcon, CheckCircleRounded as CheckIcon, PersonOutline as PersonIcon,
   ExpandMore as ExpandMoreIcon, ExpandLess as ExpandLessIcon, KeyboardArrowDown as ArrowDownIcon,
   PrintOutlined as PrintIcon,
 } from '@mui/icons-material';
-import { useDishes } from '../api/hooks';
 import {
-  useCreatePosOrder, usePosOrders, usePosSummary, useSetOrderStatus, lookupPosCustomer, type PosOrder,
+  useCreatePosOrder, usePayPosOrder, usePosOrders, usePosSummary, useSetOrderStatus, lookupPosCustomer,
+  printPosPrecheck, type PosOrder, type PosPaymentResult,
 } from '../api/pos';
 import { apiError } from '../api/inventory';
 import { useQueryClient } from '@tanstack/react-query';
+import { useChangeShiftOrderPayment, useRefundPosOrder } from '../api/waiter';
 import {
-  useFiscalState, fiscalShift, fiscalSell, fiscalReturn, SHIFT_TEXT, type FiscalReceiptResult,
+  useFiscalState, fiscalShift, fiscalSell, fiscalReturn, SHIFT_TEXT,
 } from '../api/fiscal';
 import ProductModal from '../components/ProductModal';
 import DiscountDialog from '../components/DiscountDialog';
@@ -26,10 +27,12 @@ import { useCan, P } from '../auth/permissions';
 import FullscreenButton from '../components/FullscreenButton';
 import { useIsFullscreen, useWorkScreen } from '../hooks/useFullscreen';
 import type { Dish, SelectedAddon } from '../types';
-import { resolveMediaUrl } from '../utils/media';
+import PosDraftDialogs from './PosDraftDialogs';
+import PosMenu from '../components/PosMenu';
 import { tokens } from '../theme';
 import { isWeightedDish, priceForWeight, weightLabel } from '../utils/weight';
 import { allowedOrderTypes, isAllowedFor, describeOrderTypes } from '../utils/orderTypes';
+import { useRestaurantSettings } from '../api/hooks';
 
 interface TicketLine {
   key: string;
@@ -47,6 +50,12 @@ interface TicketLine {
 }
 
 const money = (v: number) => `${Math.round(v * 100) / 100} ₽`.replace('.', ',');
+const orderCountText = (count: number) => {
+  const tens = count % 100;
+  const units = count % 10;
+  const word = tens >= 11 && tens <= 14 ? 'заказов' : units === 1 ? 'заказ' : units >= 2 && units <= 4 ? 'заказа' : 'заказов';
+  return `${count} ${word}`;
+};
 const lineTotal = (l: TicketLine) => (l.unitPrice + l.addons.reduce((s, a) => s + a.price * a.quantity, 0)) * l.quantity;
 const lineKey = (id: number, addons: SelectedAddon[], comment: string, weight?: number) =>
   `${id}|${weight ?? ''}|${addons.map(a => `${a.addonId}x${a.quantity}`).sort().join(',')}|${comment}`;
@@ -64,97 +73,6 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 // ============ Меню кассы ============
-
-const PosMenu: React.FC<{ onPick: (card: Dish) => void }> = ({ onPick }) => {
-  const theme = useTheme();
-  const t = tokens[theme.palette.mode];
-  const { data: menu = [], isLoading } = useDishes();
-  const [search, setSearch] = React.useState('');
-  const [section, setSection] = React.useState('');
-
-  const cards = React.useMemo(() =>
-    menu
-      .filter(i => i.parentId === null || i.parentId === undefined)
-      .map(i => ({ ...i, children: (i.children ?? []).filter(c => c.isAvailable) }))
-      .filter(i => i.isAvailable && i.children.length > 0),
-  [menu]);
-
-  const sections = React.useMemo(() => [...new Set(cards.map(c => c.category?.trim() || 'Меню'))], [cards]);
-  const q = search.trim().toLowerCase();
-  const visible = cards.filter(c =>
-    (!section || (c.category?.trim() || 'Меню') === section) &&
-    (!q || c.name.toLowerCase().includes(q) || c.children.some(ch => ch.name.toLowerCase().includes(q))));
-
-  return (
-    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, minWidth: 0 }}>
-      <TextField
-        placeholder="Поиск по меню"
-        value={search}
-        onChange={e => setSearch(e.target.value)}
-        size="small"
-        sx={{ '& .MuiOutlinedInput-root': { bgcolor: 'background.paper' } }}
-        slotProps={{ input: { startAdornment: <InputAdornment position="start"><SearchIcon sx={{ color: 'text.secondary' }} /></InputAdornment> } }}
-      />
-      <Box sx={{ display: 'flex', gap: 0.75, overflowX: 'auto', pb: 0.5, scrollbarWidth: 'none', '&::-webkit-scrollbar': { display: 'none' } }}>
-        <Chip label="Все" color={section === '' ? 'primary' : 'default'} onClick={() => setSection('')} sx={{ bgcolor: section === '' ? undefined : 'background.paper' }} />
-        {sections.map(s => (
-          <Chip key={s} label={s} color={section === s ? 'primary' : 'default'} onClick={() => setSection(section === s ? '' : s)}
-            sx={{ bgcolor: section === s ? undefined : 'background.paper', flexShrink: 0 }} />
-        ))}
-      </Box>
-
-      {isLoading ? (
-        <Box sx={{ display: 'grid', placeItems: 'center', py: 8 }}><CircularProgress /></Box>
-      ) : (
-        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(3, minmax(0, 1fr))', xl: 'repeat(4, minmax(0, 1fr))' }, gap: 1 }}>
-          {visible.map(card => {
-            const img = card.primaryImage || card.images?.find(i => i.isPrimary)?.filePath || card.images?.[0]?.filePath;
-            const prices = card.children.map(c => c.price);
-            const min = Math.min(...prices);
-            return (
-              <Box
-                key={card.id}
-                component="button"
-                type="button"
-                onClick={() => onPick(card)}
-                sx={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 1.25,
-                  p: 1,
-                  border: 0,
-                  borderRadius: '16px',
-                  bgcolor: 'background.paper',
-                  color: 'text.primary',
-                  font: 'inherit',
-                  textAlign: 'left',
-                  cursor: 'pointer',
-                  minHeight: 72,
-                  transition: 'transform 0.08s ease, box-shadow 0.15s ease',
-                  '&:hover': { boxShadow: '0 4px 14px rgba(33,32,31,0.08)' },
-                  '&:active': { transform: 'scale(0.98)' },
-                }}
-              >
-                <Box sx={{ width: 56, height: 56, borderRadius: '12px', overflow: 'hidden', bgcolor: t.surfaceMuted, flexShrink: 0, display: 'grid', placeItems: 'center' }}>
-                  {img ? <Box component="img" src={resolveMediaUrl(img)} alt="" loading="lazy" sx={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                    : <Typography aria-hidden sx={{ fontSize: 26 }}>🍽️</Typography>}
-                </Box>
-                <Box sx={{ minWidth: 0 }}>
-                  <Typography sx={{ fontWeight: 600, fontSize: '0.92rem', lineHeight: 1.25, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
-                    {card.name}
-                  </Typography>
-                  <Typography sx={{ fontWeight: 800, fontSize: '0.92rem', mt: 0.25 }}>
-                    {card.children.length > 1 && min !== Math.max(...prices) ? 'от ' : ''}{money(min)}{card.isWeighted ? ' / 100 г' : ''}
-                  </Typography>
-                </Box>
-              </Box>
-            );
-          })}
-        </Box>
-      )}
-    </Box>
-  );
-};
 
 // ============ Чек ============
 
@@ -193,20 +111,24 @@ const useHiddenBelow = (deps: unknown) => {
 const Ticket: React.FC<{
   lines: TicketLine[];
   onChange: (lines: TicketLine[]) => void;
-  onDone: (orderId: number, change: number | null, fiscal: FiscalReceiptResult | null) => void;
+  onDone: (orderId: number, payment?: PosPaymentResult) => void;
 }> = ({ lines, onChange, onDone }) => {
   const theme = useTheme();
   const t = tokens[theme.palette.mode];
   const create = useCreatePosOrder();
+  const payOrder = usePayPosOrder();
+  const { data: settings } = useRestaurantSettings();
   const [orderType, setOrderType] = React.useState<'В зале' | 'Самовывоз'>('В зале');
+  const [sendToKitchen, setSendToKitchen] = React.useState(true);
+  const kitchenEnabled = settings?.serviceModes?.kitchenEnabled !== false;
+  const [createdForPayment, setCreatedForPayment] = React.useState<{ id: number; total: number } | null>(null);
   const [payment, setPayment] = React.useState<'cash' | 'card'>('card');
-  const [cash, setCash] = React.useState('');
+  const [cashReceived, setCashReceived] = React.useState('');
   const [showGuest, setShowGuest] = React.useState(false);
   const [phone, setPhone] = React.useState('');
   const [name, setName] = React.useState('');
   const [guest, setGuest] = React.useState<{ found: boolean; name?: string; points?: number } | null>(null);
   const [comment, setComment] = React.useState('');
-  const [toKitchen, setToKitchen] = React.useState(true);
   const [error, setError] = React.useState('');
   // Скидка (право «Скидки»)
   const canDiscount = useCan()(P.Discounts);
@@ -218,8 +140,6 @@ const Ticket: React.FC<{
   const full = lines.reduce((s, l) => s + lineTotal(l), 0);
   const discount = disc ? discountOf(disc.type, disc.value, full) : 0;
   const total = full - discount;
-  const received = parseFloat(cash.replace(',', '.')) || 0;
-  const change = payment === 'cash' && received > 0 ? received - total : null;
   const count = lines.reduce((s, l) => s + l.quantity, 0);
   const blocked = lines.filter(l => !isAllowedFor(l.allowed, orderType));
 
@@ -240,16 +160,12 @@ const Ticket: React.FC<{
     onChange(lines.flatMap(l => (l.key !== key ? [l] : l.quantity + delta <= 0 ? [] : [{ ...l, quantity: l.quantity + delta }])));
 
   const reset = () => {
-    setCash(''); setPhone(''); setName(''); setGuest(null); setComment(''); setShowGuest(false); setError(''); setDisc(null);
+    setPhone(''); setName(''); setGuest(null); setComment(''); setShowGuest(false); setError(''); setDisc(null);
   };
 
-  const submit = async () => {
+  const submit = async (payImmediately: boolean) => {
     setError('');
     if (lines.length === 0) return;
-    if (payment === 'cash' && cash && received < total) {
-      setError('Получено меньше суммы чека');
-      return;
-    }
     try {
       const res = await create.mutateAsync({
         items: lines.map(l => ({
@@ -260,24 +176,50 @@ const Ticket: React.FC<{
           comment: l.comment || undefined,
         })),
         orderType,
-        paymentMethod: payment,
-        cashReceived: payment === 'cash' && cash ? received : null,
+        // Заказ создаётся неоплаченным; способ оплаты выбирается только при подтверждении расчёта.
+        paymentMethod: 'cash',
+        sendToKitchen: kitchenEnabled && sendToKitchen,
         customerName: name.trim() || null,
         phone: phone.trim() || null,
         comment: comment.trim() || null,
-        sendToKitchen: toKitchen,
         discountType: disc?.type ?? null,
         discountValue: disc?.value ?? null,
       });
-      onDone(res.id, res.change, res.fiscal ?? null);
+      if (payImmediately) {
+        setCreatedForPayment({ id: res.id, total: res.total });
+        setPayment('card');
+        setCashReceived('');
+      } else {
+        onDone(res.id);
+      }
       reset();
     } catch (e) {
       setError(apiError(e));
     }
   };
 
-  const quickCash = [...new Set([Math.ceil(total / 100) * 100, Math.ceil(total / 500) * 500, 1000, 2000, 5000])]
-    .filter(v => v >= total && v > 0).slice(0, 4);
+  const payCreatedOrder = async () => {
+    if (!createdForPayment) return;
+    setError('');
+    try {
+      const result = await payOrder.mutateAsync({
+        id: createdForPayment.id,
+        paymentMethod: payment,
+        cashReceived: payment === 'cash' && cashReceived ? Number(cashReceived.replace(',', '.')) : null,
+      });
+      const id = createdForPayment.id;
+      setCreatedForPayment(null);
+      onDone(id, result);
+    } catch (e) { setError(apiError(e)); }
+  };
+
+  const leaveUnpaid = () => {
+    if (!createdForPayment) return;
+    const id = createdForPayment.id;
+    setCreatedForPayment(null);
+    setError('');
+    onDone(id);
+  };
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
@@ -357,49 +299,24 @@ const Ticket: React.FC<{
       )}
       </Box>
 
-      {/* Оформление */}
-      <Box sx={{ px: 2, pt: 1.5, pb: 2, borderTop: '1px solid', borderColor: 'divider', display: 'flex', flexDirection: 'column', gap: 1.25 }}>
-        {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
+      {/* Настройки прокручиваются отдельно; действия оплаты остаются на виду */}
+      <Box sx={{ px: 2, pt: 1.25, display: 'flex', flexDirection: 'column', gap: 0.75, flex: '0 1 auto', minHeight: 0, maxHeight: '38%', overflowY: 'auto' }}>
         {blocked.length > 0 && (
           <Alert severity="warning">
             {blocked.map(l => l.title).join(', ')} — {describeOrderTypes(blocked[0].allowed ?? [])}. Переключите «В зале» или уберите из чека.
           </Alert>
         )}
 
-        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1 }}>
+        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr', gap: 1 }}>
           <ToggleButtonGroup exclusive size="small" value={orderType} onChange={(_, v) => v && setOrderType(v)} sx={{ display: 'flex', '& .MuiToggleButton-root': { flex: 1 } }}>
             <ToggleButton value="В зале">В зале</ToggleButton>
             <ToggleButton value="Самовывоз">С собой</ToggleButton>
           </ToggleButtonGroup>
-          <ToggleButtonGroup exclusive size="small" value={payment} onChange={(_, v) => v && setPayment(v)} sx={{ display: 'flex', '& .MuiToggleButton-root': { flex: 1 } }}>
-            <ToggleButton value="card">Карта</ToggleButton>
-            <ToggleButton value="cash">Наличные (АТОЛ)</ToggleButton>
-          </ToggleButtonGroup>
         </Box>
-
-        {payment === 'cash' && lines.length > 0 && (
-          <Box>
-            <Box sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
-              <TextField
-                size="small"
-                type="number"
-                placeholder="Получено"
-                value={cash}
-                onChange={e => setCash(e.target.value)}
-                sx={{ flex: 1 }}
-                slotProps={{ input: { endAdornment: <InputAdornment position="end">₽</InputAdornment> }, htmlInput: { min: 0, inputMode: 'decimal' } }}
-              />
-              <Typography sx={{ fontWeight: 700, minWidth: 110, textAlign: 'right', color: change !== null && change < 0 ? tokens.chili : 'text.primary' }}>
-                {change === null ? 'без сдачи' : change < 0 ? `не хватает ${money(-change)}` : `сдача ${money(change)}`}
-              </Typography>
-            </Box>
-            <Box sx={{ display: 'flex', gap: 0.75, mt: 0.75, flexWrap: 'wrap' }}>
-              {quickCash.map(v => (
-                <Chip key={v} label={money(v)} size="small" onClick={() => setCash(String(v))} />
-              ))}
-            </Box>
-          </Box>
-        )}
+        {kitchenEnabled && <FormControlLabel
+          control={<Switch checked={sendToKitchen} onChange={e => setSendToKitchen(e.target.checked)} />}
+          label="Отправить заказ на кухню"
+        />}
 
         {canDiscount && lines.length > 0 && (
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
@@ -431,27 +348,59 @@ const Ticket: React.FC<{
               <TextField size="small" label="Имя" value={name} onChange={e => setName(e.target.value)} helperText=" " />
             </Box>
             <TextField size="small" label="Комментарий для кухни" value={comment} onChange={e => setComment(e.target.value)} />
-            <FormControlLabel control={<Switch checked={toKitchen} onChange={e => setToKitchen(e.target.checked)} />} label="Сразу отправить на кухню" />
           </Box>
         </Collapse>
+      </Box>
 
+      <Box sx={{ px: 2, pt: 1, pb: 1.5, borderTop: '1px solid', borderColor: 'divider', display: 'flex', flexDirection: 'column', gap: 0.75, flexShrink: 0, bgcolor: 'background.paper' }}>
+        {error && <Alert severity="error" onClose={() => setError('')} sx={{ py: 0 }}>{error}</Alert>}
+        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr', gap: 0.75 }}>
+        <Button
+          variant="contained"
+          color="primary"
+          disabled={lines.length === 0 || create.isPending || blocked.length > 0}
+          onClick={() => void submit(true)}
+          startIcon={create.isPending ? <CircularProgress size={18} color="inherit" /> : undefined}
+          sx={{ minHeight: 44, py: 0.75 }}
+        >
+          {create.isPending ? 'Создаю заказ…' : `Оплатить сразу · ${money(total)}`}
+        </Button>
         <Button
           variant="contained"
           color="secondary"
-          size="large"
-          disabled={lines.length === 0 || create.isPending || (change !== null && change < 0) || blocked.length > 0}
-          onClick={submit}
+          disabled={lines.length === 0 || create.isPending || blocked.length > 0}
+          onClick={() => void submit(false)}
           startIcon={create.isPending ? <CircularProgress size={18} color="inherit" /> : undefined}
-          sx={{ minHeight: 56, fontSize: '1.05rem' }}
+          sx={{ minHeight: 40, py: 0.5 }}
         >
-          {lines.length === 0 ? 'Чек пуст' : `Принять оплату · ${money(total)}`}
+          {create.isPending ? 'Создаю заказ…' : `${kitchenEnabled && sendToKitchen ? 'На кухню' : 'Создать предчек'} · оплатить позже`}
         </Button>
+        </Box>
         {lines.length > 0 && (
-          <Typography variant="caption" color="text.secondary" sx={{ textAlign: 'center' }}>
-            {count} поз. · {payment === 'card' ? 'оплата картой' : 'наличными'} · {orderType === 'В зале' ? 'в зале' : 'с собой'}
+          <Typography variant="caption" color="text.secondary" sx={{ textAlign: 'center', lineHeight: 1.2 }}>
+            {count} поз. · {kitchenEnabled && sendToKitchen ? 'на кухню' : 'без кухни'} · {orderType === 'В зале' ? 'в зале' : 'с собой'}
           </Typography>
         )}
       </Box>
+      <Dialog open={!!createdForPayment} onClose={leaveUnpaid} maxWidth="xs" fullWidth>
+        <DialogContent>
+          <Typography sx={{ fontWeight: 800, fontSize: '1.2rem', mb: 1 }}>Оплатить заказ № {createdForPayment?.id}</Typography>
+          <Typography sx={{ mb: 2 }}>К оплате: <b>{createdForPayment ? money(createdForPayment.total) : ''}</b></Typography>
+          <ToggleButtonGroup exclusive fullWidth value={payment} onChange={(_, value) => value && setPayment(value)}>
+            <ToggleButton value="card">Карта</ToggleButton><ToggleButton value="cash">Наличные</ToggleButton>
+          </ToggleButtonGroup>
+          {payment === 'cash' && <TextField fullWidth sx={{ mt: 2 }} type="number" label="Получено наличными" value={cashReceived}
+            onChange={e => setCashReceived(e.target.value)} slotProps={{ htmlInput: { min: 0, inputMode: 'decimal' } }} />}
+          {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 3, justifyContent: 'space-between' }}>
+          <Button onClick={leaveUnpaid}>Оплатить позже</Button>
+          <Button variant="contained" color="secondary" onClick={() => void payCreatedOrder()} disabled={payOrder.isPending ||
+            (payment === 'cash' && !!cashReceived && Number(cashReceived.replace(',', '.')) < (createdForPayment?.total ?? 0))}>
+            {payOrder.isPending ? 'Провожу оплату…' : 'Подтвердить оплату'}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 };
@@ -499,9 +448,8 @@ const FiscalLine: React.FC<{ order: PosOrder; busy: boolean; onPrint: (kind: 'se
 const PosOrders: React.FC = () => {
   const theme = useTheme();
   const t = tokens[theme.palette.mode];
-  const [all, setAll] = React.useState(false);
-  const [active, setActive] = React.useState(true);
-  const { data: orders = [], isLoading } = usePosOrders(all);
+  const [filter, setFilter] = React.useState<'all' | 'new' | 'working' | 'payment'>('all');
+  const { data: orders = [], isLoading } = usePosOrders();
   const setStatus = useSetOrderStatus();
   const qc = useQueryClient();
   const { data: fiscal } = useFiscalState(false);
@@ -509,6 +457,15 @@ const PosOrders: React.FC = () => {
   const [withReturn, setWithReturn] = React.useState(true);
   const [printing, setPrinting] = React.useState<number | null>(null);
   const [error, setError] = React.useState('');
+  const [editing, setEditing] = React.useState<PosOrder | null>(null);
+  const [paying, setPaying] = React.useState<PosOrder | null>(null);
+  const [changeMessage, setChangeMessage] = React.useState('');
+  const [changingPayment, setChangingPayment] = React.useState<PosOrder | null>(null);
+  const [refundingOrder, setRefundingOrder] = React.useState<PosOrder | null>(null);
+  const [refundReason, setRefundReason] = React.useState('');
+  const [selectedOrder, setSelectedOrder] = React.useState<PosOrder | null>(null);
+  const changeOrderPayment = useChangeShiftOrderPayment();
+  const refundPosOrder = useRefundPosOrder();
 
   const print = async (id: number, kind: 'sell' | 'return') => {
     setPrinting(id);
@@ -525,25 +482,82 @@ const PosOrders: React.FC = () => {
     }
   };
 
+  const printPrecheck = async (id: number) => {
+    setPrinting(id);
+    setError('');
+    try { await printPosPrecheck(id); }
+    catch (e) { setError(apiError(e)); }
+    finally { setPrinting(null); }
+  };
+
   const cancel = async (o: PosOrder, refund: boolean) => {
     setConfirmCancel(null);
     if (await change(o.id, 'Отменён') && refund) await print(o.id, 'return');
   };
 
-  const list = active ? orders.filter(o => !['Выполнен', 'Доставлен', 'Отменён'].includes(o.status)) : orders;
+  const submitPaymentChange = async () => {
+    if (!changingPayment) return;
+    const order = changingPayment;
+    try {
+      const nextMethod = order.paymentMethod === 'cash' ? 'card' : 'cash';
+      const result = await changeOrderPayment.mutateAsync({ id: order.id, paymentMethod: nextMethod });
+      setChangeMessage(`Заказ №${order.id}: оплата изменена на ${nextMethod === 'cash' ? 'наличные' : 'карту'}${result.returned ? ', старый чек возвращён' : ''}${result.fiscal?.status === 'done' ? ` · новый ФД ${result.fiscal.fiscalDocumentNumber ?? '—'}` : result.fiscal?.status === 'error' ? ` · новый чек не пробит: ${result.fiscal.error ?? 'ошибка кассы'}` : ''}`);
+      setChangingPayment(null);
+    } catch (e) { setError(apiError(e)); }
+  };
+
+  const submitPosRefund = async () => {
+    if (!refundingOrder) return;
+    try {
+      const result = await refundPosOrder.mutateAsync({ id: refundingOrder.id, reason: refundReason.trim() });
+      setChangeMessage(`Заказ №${refundingOrder.id}: возврат зарегистрирован${result.returned ? ` · чек возврата ФД ${result.returned.fiscalDocumentNumber ?? '—'}` : ''}. Деньги верните гостю через кассу или терминал.`);
+      setRefundingOrder(null);
+      setRefundReason('');
+    } catch (e) { setError(apiError(e)); }
+  };
+
+  const newOrders = orders.filter(o => o.status === 'Новый');
+  const paymentOrders = orders.filter(o => o.status === 'Готов' && o.paymentStatus !== 'paid' && o.paymentStatus !== 'refunded');
+  const workingOrders = orders.filter(o => ['Принят', 'Готовится', 'Готов', 'В пути'].includes(o.status)
+    && !(o.status === 'Готов' && o.paymentStatus !== 'paid' && o.paymentStatus !== 'refunded'));
+  const counts = { all: orders.length, new: newOrders.length, working: workingOrders.length, payment: paymentOrders.length };
+  const list = filter === 'new' ? newOrders : filter === 'working' ? workingOrders : filter === 'payment' ? paymentOrders : orders;
+  const emptyMessage = filter === 'all' ? 'Заказов за смену ещё не было'
+    : filter === 'new' ? 'Нет новых заказов'
+      : filter === 'working' ? 'Нет заказов в работе' : 'Нет заказов, ожидающих оплаты';
+
+  const filterButton = (key: keyof typeof counts, label: string) => (
+    <ToggleButton key={key} value={key} sx={{ px: { xs: 0.75, sm: 1.25 }, py: 0.75, fontSize: '0.875rem' }}>
+      <Badge badgeContent={counts[key]} showZero max={999}
+        sx={{
+          display: 'inline-flex', alignItems: 'center',
+          '& .MuiBadge-badge': {
+            position: 'static', transform: 'none', ml: 0.75, p: 0,
+            minWidth: 20, height: 20, borderRadius: '50%',
+            fontSize: '0.68rem', fontWeight: 800,
+            bgcolor: filter === key ? 'primary.main' : 'action.selected',
+            color: filter === key ? 'primary.contrastText' : 'text.secondary',
+          },
+        }}>
+        <Box component="span">{label}</Box>
+      </Badge>
+    </ToggleButton>
+  );
 
   const change = async (id: number, status: string) => {
     try { await setStatus.mutateAsync({ id, status }); return true; } catch (e) { setError(apiError(e)); return false; }
   };
 
   return (
-    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
-      <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'center' }}>
-        <ToggleButtonGroup exclusive size="small" value={active} onChange={(_, v) => v !== null && setActive(v)}>
-          <ToggleButton value={true}>В работе</ToggleButton>
-          <ToggleButton value={false}>Все за сегодня</ToggleButton>
+    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.25 }}>
+      <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
+        <ToggleButtonGroup exclusive size="small" value={filter} onChange={(_, value) => value && setFilter(value)}
+          sx={{ maxWidth: '100%', overflowX: 'auto', flexWrap: 'nowrap', scrollbarWidth: 'none', '&::-webkit-scrollbar': { display: 'none' } }}>
+          {filterButton('all', 'Все заказы')}
+          {filterButton('new', 'Новые')}
+          {filterButton('working', 'В работе')}
+          {filterButton('payment', 'Ожидают оплаты')}
         </ToggleButtonGroup>
-        <FormControlLabel control={<Switch checked={all} onChange={e => setAll(e.target.checked)} />} label="И заказы с сайта" />
       </Box>
       {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
 
@@ -551,64 +565,118 @@ const PosOrders: React.FC = () => {
         <Box sx={{ display: 'grid', placeItems: 'center', py: 6 }}><CircularProgress /></Box>
       ) : list.length === 0 ? (
         <Box sx={{ bgcolor: 'background.paper', borderRadius: '20px', py: 6, textAlign: 'center', color: 'text.secondary' }}>
-          {active ? 'Нет заказов в работе' : 'Сегодня заказов ещё не было'}
+          {emptyMessage}
         </Box>
       ) : (
-        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'repeat(2, minmax(0, 1fr))', lg: 'repeat(3, minmax(0, 1fr))' }, gap: 1.5 }}>
+        <Box sx={{
+          display: 'grid', width: '100%', maxWidth: 1680,
+          gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'repeat(2, minmax(0, 1fr))', lg: 'repeat(3, minmax(0, 1fr))' },
+          alignItems: 'start', gap: 1.25,
+        }}>
           {list.map(o => {
-            const next = NEXT_STATUS[o.status];
             const color = STATUS_COLORS[o.status] ?? '#7B776F';
+            const next = NEXT_STATUS[o.status];
+            const paymentLabel = o.paymentStatus === 'refunded' ? 'Возврат'
+              : o.paymentStatus !== 'paid' ? 'Ожидает оплаты'
+                : o.paymentMethod === 'cash' ? 'Наличные'
+                  : o.paymentMethod === 'card' ? 'Карта'
+                    : o.paymentMethod === 'check' ? 'Счёт стола' : o.paymentMethod === 'mixed' ? 'Раздельно' : 'Онлайн';
             return (
-              <Box key={o.id} sx={{ bgcolor: 'background.paper', borderRadius: '20px', p: 2, display: 'flex', flexDirection: 'column', gap: 1 }}>
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                  <Typography sx={{ fontWeight: 800, fontSize: '1.3rem', flex: 1 }}>№ {o.id}</Typography>
+              <Box key={o.id} sx={{
+                bgcolor: 'background.paper', border: '1px solid', borderColor: 'divider',
+                borderRadius: '16px', p: 1.5, display: 'flex', flexDirection: 'column', gap: 0.75,
+                boxShadow: theme.palette.mode === 'light' ? '0 3px 14px rgba(33,32,31,0.045)' : 'none',
+              }}>
+                <ButtonBase onClick={() => setSelectedOrder(o)} sx={{ display: 'flex', flexDirection: 'column', gap: 0.65, width: '100%', alignItems: 'stretch', textAlign: 'left', borderRadius: 2 }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+                  <Typography sx={{ fontWeight: 800, fontSize: '1.1rem', flex: 1 }}>№ {o.id}</Typography>
                   <Chip size="small" label={o.status} sx={{ bgcolor: `${color}1f`, color, fontWeight: 700 }} />
                 </Box>
-                <Typography variant="body2" color="text.secondary">
+                <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.3 }}>
                   {new Date(o.createdAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}
                   {' · '}{o.deliveryType === 'Самовывоз' ? 'с собой' : o.deliveryType === 'В зале' ? 'в зале' : o.deliveryType.toLowerCase()}
                   {o.source !== 'pos' ? ' · сайт' : ''}
                   {o.customerName && o.customerName !== 'Гость' ? ` · ${o.customerName}` : ''}
                 </Typography>
-                {fiscal?.enabled && (o.paymentMethod === 'cash' || o.paymentMethod === 'card') && (
-                  <FiscalLine order={o} busy={printing === o.id} onPrint={kind => print(o.id, kind)} />
-                )}
-                <Box sx={{ bgcolor: t.surfaceMuted, borderRadius: '12px', px: 1.5, py: 1 }}>
-                  {o.items.map((i, idx) => (
-                    <Typography key={idx} variant="body2">
+                <Box className="order-items" sx={{ bgcolor: t.surfaceMuted, borderRadius: '10px', px: 1.25, py: 0.75, transition: 'background-color 120ms ease', '.MuiButtonBase-root:hover &': { bgcolor: 'action.hover' } }}>
+                  {o.items.slice(0, 3).map((i, idx) => (
+                    <Typography key={idx} variant="body2" sx={{ fontSize: '0.84rem', lineHeight: 1.35 }}>
                       <b>{i.quantity}×</b> {i.name}
                       {i.addons.length > 0 && <Box component="span" sx={{ color: 'text.secondary' }}> + {i.addons.map(a => a.addonName).join(', ')}</Box>}
                     </Typography>
                   ))}
-                  {o.notes && <Typography variant="body2" sx={{ mt: 0.5, fontStyle: 'italic' }}>«{o.notes}»</Typography>}
+                  {o.items.length > 3 && <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.25 }}>Ещё {o.items.length - 3} поз.</Typography>}
+                  {o.notes && <Typography variant="caption" sx={{ mt: 0.25, fontStyle: 'italic' }}>«{o.notes}»</Typography>}
                 </Box>
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 'auto' }}>
-                  <Typography sx={{ fontWeight: 800, flex: 1 }}>
-                    {money(o.total)}
-                    <Typography component="span" variant="body2" color="text.secondary">
-                      {' '}{o.paymentMethod === 'cash' ? 'нал' : o.paymentMethod === 'card' ? 'карта' : o.paymentMethod === 'check' ? 'стол, не оплачен' : o.paymentMethod === 'mixed' ? 'стол, раздельно' : 'онлайн'}
-                    </Typography>
-                  </Typography>
-                  {!['Выполнен', 'Доставлен', 'Отменён'].includes(o.status) && (
-                    <Button size="small" onClick={() => { setWithReturn(true); setConfirmCancel(o); }} sx={{ color: 'text.secondary' }}>Отменить</Button>
-                  )}
-                  {next && (
-                    <Button variant="contained" size="small" onClick={() => change(o.id, next.status)} disabled={setStatus.isPending}>
-                      {next.label}
-                    </Button>
-                  )}
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mt: 0.25 }}>
+                  <Typography sx={{ fontWeight: 800, fontSize: '1rem', flex: 1 }}>{money(o.total)}</Typography>
+                  <Chip size="small" variant="outlined" label={paymentLabel}
+                    color={o.paymentStatus === 'paid' ? 'success' : o.paymentStatus === 'refunded' ? 'default' : 'warning'}
+                    sx={{ fontWeight: 650 }} />
                 </Box>
+                </ButtonBase>
+                {next && <Button variant="contained" color="secondary" size="small" fullWidth sx={{ minHeight: 34, py: 0.5 }}
+                  onClick={() => void change(o.id, next.status)} disabled={setStatus.isPending}>
+                  {next.label}
+                </Button>}
               </Box>
             );
           })}
         </Box>
       )}
 
+      <Dialog open={!!selectedOrder} onClose={() => setSelectedOrder(null)} maxWidth="sm" fullWidth>
+        <DialogContent>
+          <Typography sx={{ fontWeight: 800, fontSize: '1.2rem' }}>Заказ № {selectedOrder?.id}</Typography>
+          {selectedOrder && <>
+            <Typography color="text.secondary" sx={{ mb: 1 }}>{selectedOrder.status} · {money(selectedOrder.total)} · {selectedOrder.paymentStatus === 'paid' ? (selectedOrder.paymentMethod === 'cash' ? 'наличные' : selectedOrder.paymentMethod === 'card' ? 'карта' : 'онлайн') : 'не оплачен'}</Typography>
+            <Box sx={{ bgcolor: 'action.hover', borderRadius: 2, p: 1.5 }}>
+              {selectedOrder.items.map((item, index) => <Typography key={index} variant="body2">{item.quantity} × {item.name}{item.addons.length ? ` + ${item.addons.map(a => a.addonName).join(', ')}` : ''}</Typography>)}
+            </Box>
+            {selectedOrder.notes && <Typography sx={{ mt: 1 }} color="text.secondary">Комментарий: {selectedOrder.notes}</Typography>}
+            {selectedOrder.source === 'pos' && <Button size="small" sx={{ mt: 1 }} startIcon={<PrintIcon />} disabled={printing === selectedOrder.id} onClick={() => void printPrecheck(selectedOrder.id)}>
+              {printing === selectedOrder.id ? 'Печать…' : 'Предчек · печать / повторить'}
+            </Button>}
+            {selectedOrder.paymentStatus === 'paid' && fiscal?.enabled && ['cash', 'card'].includes(selectedOrder.paymentMethod) &&
+              <FiscalLine order={selectedOrder} busy={printing === selectedOrder.id} onPrint={kind => print(selectedOrder.id, kind)} />}
+            <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', mt: 2 }}>
+              {selectedOrder.paymentStatus === 'paid' && ['cash', 'card'].includes(selectedOrder.paymentMethod) && selectedOrder.status !== 'Отменён' &&
+                <Button onClick={() => { setChangingPayment(selectedOrder); setSelectedOrder(null); }}>Сменить оплату</Button>}
+              {selectedOrder.source === 'pos' && selectedOrder.paymentStatus === 'paid' && ['Выполнен', 'Доставлен', 'Отменён'].includes(selectedOrder.status) &&
+                <Button color="error" onClick={() => { setRefundingOrder(selectedOrder); setRefundReason(''); setSelectedOrder(null); }}>Возврат</Button>}
+              {selectedOrder.source === 'pos' && (['Новый', 'Принят'].includes(selectedOrder.status) || (selectedOrder.paymentStatus === 'paid' && ['Выполнен', 'Доставлен'].includes(selectedOrder.status))) && selectedOrder.paymentStatus !== 'refunded' &&
+                <Button onClick={() => { setEditing(selectedOrder); setSelectedOrder(null); }}>{selectedOrder.paymentStatus === 'paid' ? 'Редактировать заказ' : 'Редактировать предчек'}</Button>}
+              {selectedOrder.source === 'pos' && selectedOrder.paymentStatus === 'unpaid' &&
+                <Button variant="contained" onClick={() => { setPaying(selectedOrder); setSelectedOrder(null); }}>Оплатить</Button>}
+              {!['Выполнен', 'Доставлен', 'Отменён'].includes(selectedOrder.status) &&
+                <Button color="error" onClick={() => { setWithReturn(true); setConfirmCancel(selectedOrder); setSelectedOrder(null); }}>Отменить заказ</Button>}
+            </Box>
+          </>}
+        </DialogContent>
+        <DialogActions><Button onClick={() => setSelectedOrder(null)}>Закрыть</Button></DialogActions>
+      </Dialog>
+
+      <PosDraftDialogs
+        editing={editing}
+        paying={paying}
+        onCloseEdit={() => setEditing(null)}
+        onClosePay={() => setPaying(null)}
+        onPayment={result => {
+          if (result.change != null && result.change > 0) setChangeMessage(`Сдача: ${money(result.change)}`);
+          if (result.fiscal?.status === 'error') setError(`Продажа оплачена, но фискальный чек не пробит: ${result.fiscal.error ?? 'ошибка кассы'}`);
+        }}
+        onEditDone={result => setChangeMessage(result.paymentStatus === 'paid'
+          ? `Заказ №${result.id} изменён${result.returned ? ' · старый чек возвращён' : ''}${result.fiscal?.status === 'done' ? ` · новый чек ФД ${result.fiscal.fiscalDocumentNumber ?? '—'}` : result.fiscal?.status === 'error' ? ` · новый чек не пробит: ${result.fiscal.error ?? 'ошибка кассы'}` : result.fiscalSkipped ? ' · фискализация отключена' : ''}`
+          : `Предчек №${result.id} изменён`)}
+      />
+
       <Dialog open={!!confirmCancel} onClose={() => setConfirmCancel(null)} maxWidth="xs" fullWidth>
         <DialogContent>
           <Typography sx={{ fontWeight: 700, fontSize: '1.1rem', mb: 1 }}>Отменить заказ № {confirmCancel?.id}?</Typography>
           <Typography color="text.secondary">
-            Продукты вернутся на склад. Деньги гостю нужно вернуть вручную{confirmCancel?.paymentMethod === 'card' ? ' через терминал' : ''}.
+            {confirmCancel?.paymentStatus === 'unpaid'
+              ? 'Предчек будет отменён. Оплата ещё не принималась.'
+              : `Продукты вернутся на склад. Деньги нужно вернуть вручную${confirmCancel?.paymentMethod === 'card' ? ' через терминал' : ''}.`}
           </Typography>
           {confirmCancel?.sold && (
             <FormControlLabel sx={{ mt: 1 }} control={<Checkbox checked={withReturn} onChange={e => setWithReturn(e.target.checked)} />} label="Пробить чек возврата" />
@@ -621,36 +689,40 @@ const PosOrders: React.FC = () => {
           </Button>
         </DialogActions>
       </Dialog>
+      <Dialog open={!!changingPayment} onClose={() => !changeOrderPayment.isPending && setChangingPayment(null)} maxWidth="xs" fullWidth>
+        <DialogContent>
+          <Typography sx={{ fontWeight: 700, fontSize: '1.1rem', mb: 1 }}>Изменить оплату заказа № {changingPayment?.id}?</Typography>
+          <Typography color="text.secondary">
+            {changingPayment?.paymentMethod === 'cash' ? 'Наличные → карта' : 'Карта → наличные'}. Если чек уже пробит, система вернёт старый фискальный чек и оформит новый.
+          </Typography>
+          <Alert severity="info" sx={{ mt: 1.5 }}>Фактически верните оплату прежним способом и примите её новым способом.</Alert>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 3 }}>
+          <Button onClick={() => setChangingPayment(null)} disabled={changeOrderPayment.isPending}>Назад</Button>
+          <Button variant="contained" onClick={() => void submitPaymentChange()} disabled={changeOrderPayment.isPending}
+            startIcon={changeOrderPayment.isPending ? <CircularProgress size={16} color="inherit" /> : undefined}>Сменить оплату</Button>
+        </DialogActions>
+      </Dialog>
+      <Dialog open={!!refundingOrder} onClose={() => !refundPosOrder.isPending && setRefundingOrder(null)} maxWidth="xs" fullWidth>
+        <DialogContent>
+          <Typography sx={{ fontWeight: 700, fontSize: '1.1rem', mb: 1 }}>Вернуть оплату по заказу № {refundingOrder?.id}?</Typography>
+          <Alert severity="warning" sx={{ mb: 1.5 }}>Деньги нужно вернуть гостю через кассу или терминал. Если чек уже пробит, система также пробьёт чек возврата.</Alert>
+          <TextField size="small" fullWidth label="Причина возврата" value={refundReason} onChange={e => setRefundReason(e.target.value)} slotProps={{ htmlInput: { maxLength: 300 } }} />
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 3 }}>
+          <Button onClick={() => setRefundingOrder(null)} disabled={refundPosOrder.isPending}>Назад</Button>
+          <Button variant="contained" color="error" onClick={() => void submitPosRefund()} disabled={refundPosOrder.isPending || refundReason.trim().length < 3}
+            startIcon={refundPosOrder.isPending ? <CircularProgress size={16} color="inherit" /> : undefined}>Зарегистрировать возврат</Button>
+        </DialogActions>
+      </Dialog>
+      <Snackbar open={!!changeMessage} autoHideDuration={5000} onClose={() => setChangeMessage('')} anchorOrigin={{ vertical: 'top', horizontal: 'center' }}>
+        <Alert severity="success" onClose={() => setChangeMessage('')}>{changeMessage}</Alert>
+      </Snackbar>
     </Box>
   );
 };
 
 // ============ Онлайн-касса ============
-
-/** Итог чека после оплаты: пробит (ФД №) или ошибка с кнопкой «Повторить» */
-const ReceiptState: React.FC<{ receipt: FiscalReceiptResult; busy: boolean; onRetry: () => void }> = ({ receipt, busy, onRetry }) => {
-  if (receipt.status === 'done') {
-    return (
-      <Typography sx={{ mt: 1.5, color: tokens.herb, fontWeight: 600 }}>
-        Чек пробит{receipt.fiscalDocumentNumber ? ` · ФД № ${receipt.fiscalDocumentNumber}` : ''}
-        {receipt.clientContact ? ` · копия на ${receipt.clientContact}` : ''}
-      </Typography>
-    );
-  }
-  return (
-    <Alert
-      severity={receipt.status === 'processing' ? 'warning' : 'error'}
-      sx={{ mt: 2, textAlign: 'left' }}
-      action={
-        <Button color="inherit" size="small" onClick={onRetry} disabled={busy} startIcon={busy ? <CircularProgress size={14} color="inherit" /> : <PrintIcon />}>
-          {receipt.status === 'processing' ? 'Проверить' : 'Повторить'}
-        </Button>
-      }
-    >
-      {receipt.status === 'processing' ? 'Касса ещё печатает чек' : 'Чек не пробит'}{receipt.error ? `: ${receipt.error}` : ''}
-    </Alert>
-  );
-};
 
 /** Смена на кассе АТОЛ: состояние, открыть, X-отчёт, закрыть (Z-отчёт) */
 const ShiftControl: React.FC = () => {
@@ -729,9 +801,7 @@ const PosPage: React.FC = () => {
   const [lines, setLines] = React.useState<TicketLine[]>([]);
   const [picking, setPicking] = React.useState<Dish | null>(null);
   const [ticketOpen, setTicketOpen] = React.useState(false);
-  const [done, setDone] = React.useState<{ id: number; change: number | null; fiscal: FiscalReceiptResult | null } | null>(null);
-  const [retrying, setRetrying] = React.useState(false);
-  const qc = useQueryClient();
+  const [done, setDone] = React.useState<{ id: number; payment?: PosPaymentResult } | null>(null);
   const [toast, setToast] = React.useState('');
 
   const addLine = (card: Dish, child: Dish, quantity: number, addons: SelectedAddon[], comment: string, weight?: number) => {
@@ -773,7 +843,7 @@ const PosPage: React.FC = () => {
     <Ticket
       lines={lines}
       onChange={setLines}
-      onDone={(id, change, fiscal) => { setDone({ id, change, fiscal }); setLines([]); setTicketOpen(false); }}
+      onDone={(id, payment) => { setDone({ id, payment }); setLines([]); setTicketOpen(false); setTab('orders'); }}
     />
   );
 
@@ -787,7 +857,7 @@ const PosPage: React.FC = () => {
         </ToggleButtonGroup>
         {summary && (
           <Box sx={{ ml: { md: 'auto' }, display: 'flex', gap: 2, color: 'text.secondary', fontSize: '0.9rem', flexWrap: 'wrap' }}>
-            <span>Сегодня: <b style={{ color: theme.palette.text.primary }}>{summary.count}</b> заказов</span>
+            <span>Смена: <b style={{ color: theme.palette.text.primary }}>{orderCountText(summary.count)}</b></span>
             <span>Выручка <b style={{ color: theme.palette.text.primary }}>{money(summary.total)}</b></span>
             <span>нал {money(summary.cash)} · карта {money(summary.card)}</span>
           </Box>
@@ -829,39 +899,20 @@ const PosPage: React.FC = () => {
         }}
       />
 
-      {/* Заказ принят */}
+      {/* Заказ создан или оплачен */}
       <Dialog open={!!done} onClose={() => setDone(null)} maxWidth="xs" fullWidth>
         <DialogContent sx={{ textAlign: 'center', pt: 4 }}>
           <CheckIcon sx={{ fontSize: 64, color: tokens.herb }} />
-          <Typography sx={{ fontWeight: 800, fontSize: '1.6rem', mt: 1 }}>Заказ № {done?.id}</Typography>
-          <Typography color="text.secondary">принят и передан на кухню</Typography>
-          {done?.fiscal && <ReceiptState
-            receipt={done.fiscal}
-            busy={retrying}
-            onRetry={async () => {
-              if (!done) return;
-              setRetrying(true);
-              try {
-                const r = await fiscalSell(done.id);
-                setDone({ ...done, fiscal: r });
-              } catch (e) {
-                setDone({ ...done, fiscal: { status: 'error', error: apiError(e) } });
-              } finally {
-                setRetrying(false);
-                qc.invalidateQueries({ queryKey: ['pos'] });
-              }
-            }}
-          />}
-          {done?.change !== null && done?.change !== undefined && done.change > 0 && (
-            <Box sx={{ mt: 2.5, bgcolor: 'rgba(255,201,51,0.25)', borderRadius: '16px', py: 2 }}>
-              <Typography color="text.secondary">Сдача</Typography>
-              <Typography sx={{ fontWeight: 800, fontSize: '2rem' }}>{money(done.change)}</Typography>
-            </Box>
-          )}
+          <Typography sx={{ fontWeight: 800, fontSize: '1.6rem', mt: 1 }}>{done?.payment ? 'Оплачено' : 'Предчек'} № {done?.id}</Typography>
+          <Typography color="text.secondary">
+            {done?.payment
+              ? `Способ оплаты: ${done.payment.paymentMethod === 'cash' ? 'наличные' : 'карта'}${done.payment.change != null ? ` · сдача ${money(done.payment.change)}` : ''}${done.payment.fiscal?.status === 'done' ? ` · фискальный чек ФД № ${done.payment.fiscal.fiscalDocumentNumber ?? '—'}` : ''}`
+              : 'Заказ создан без оплаты. Его можно рассчитать в заказах смены.'}
+          </Typography>
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 3 }}>
           <Button fullWidth variant="contained" color="secondary" size="large" autoFocus onClick={() => setDone(null)}>
-            Новый заказ
+            К заказам
           </Button>
         </DialogActions>
       </Dialog>

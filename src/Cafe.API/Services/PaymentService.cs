@@ -2,6 +2,7 @@ using Microsoft.Extensions.Options;
 using Cafe.API.Data;
 using Cafe.API.Models;
 using Cafe.API.Options;
+using Cafe.API.Services.Printing;
 
 namespace Cafe.API.Services
 {
@@ -28,6 +29,7 @@ namespace Cafe.API.Services
         private readonly YooKassaOptions _options;
         private readonly ILogger<PaymentService> _logger;
         private readonly BrandSettingsProvider _brand;
+        private readonly OrderPrecheckService _prechecks;
 
         public PaymentService(
             ApplicationDbContext context,
@@ -36,7 +38,8 @@ namespace Cafe.API.Services
             IOrderEventBus events,
             IOptions<YooKassaOptions> options,
             ILogger<PaymentService> logger,
-            BrandSettingsProvider brand)
+            BrandSettingsProvider brand,
+            OrderPrecheckService prechecks)
         {
             _context = context;
             _yooKassa = yooKassa;
@@ -44,6 +47,7 @@ namespace Cafe.API.Services
             _events = events;
             _options = options.Value;
             _brand = brand;
+            _prechecks = prechecks;
             _logger = logger;
         }
 
@@ -100,6 +104,13 @@ namespace Cafe.API.Services
                 order.PaymentStatus = "paid";
                 order.PaidAt = DateTime.UtcNow;
                 await _context.SaveChangesAsync(ct);
+                if (!(await ServiceModesProvider.GetAsync(_context)).KitchenEnabled)
+                {
+                    if (order.Status != OrderStatuses.Ready)
+                        await _statusService.ChangeStatusAsync(order, OrderStatuses.Ready);
+                    try { await _prechecks.EnqueueOnceAsync(order.Id, null); }
+                    catch (Exception ex) { _logger.LogError(ex, "Не удалось автоматически напечатать предчек оплаченного заказа #{OrderId}", order.Id); }
+                }
                 _logger.LogInformation("✅ Заказ #{OrderId} оплачен ({PaymentId})", order.Id, payment.Id);
 
                 // Оплаченный онлайн-заказ впервые становится виден кухне и персоналу

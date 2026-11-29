@@ -51,6 +51,10 @@ namespace Cafe.API.Controllers
             var orders = await _context.Orders.AsNoTracking()
                 .Where(o => o.CreatedAt >= rangeStart && o.CreatedAt < rangeEnd)
                 .Where(o => o.PaymentMethod != "online" || o.PaymentStatus == "paid" || o.PaymentStatus == "refunded")
+                // Неоплаченный предчек кассы и открытый счёт официанта — ещё не выручка.
+                .Where(o => (o.Source != PosController.Source || o.PaymentStatus == "paid")
+                    && (o.Source != SiteOrdersController.Source || o.PaymentStatus == "paid")
+                    && (o.PaymentMethod != WaiterController.PayLater || o.PaymentStatus == "paid"))
                 // Старые заказы, закрытые без оплаты, — не выручка
                 .Where(o => o.PaymentMethod != Cafe.API.Models.CheckPayments.LegacyStaff)
                 // Заказы кухни банкета — выручка считается по самим банкетам (с обслуживанием, скидкой и предоплатами)

@@ -133,6 +133,7 @@ const useWaiterMutation = <T, R = unknown>(fn: (v: T) => Promise<R>) => {
     onSettled: () => {
       qc.invalidateQueries({ queryKey: [KEY] });
       qc.invalidateQueries({ queryKey: ['kitchen-orders'] });
+      qc.invalidateQueries({ queryKey: ['pos'] });
     },
   });
 };
@@ -302,6 +303,7 @@ export interface VenueReport {
   id: number; businessDate: string; openedAt: string;
   hall: { checks: number; cash: number; card: number; refunds: number; open: number; openTotal: number };
   site: { orders: number; cash: number; card: number; online: number; refunds: number };
+  pos?: { orders: number; open: number; cash: number; card: number; refunds: number };
   banquets: { payments: number; cash: number; card: number };
   totals: { cash: number; card: number; online: number; refunds: number; revenue: number };
 }
@@ -335,6 +337,7 @@ export interface ShiftRow {
   card: number;
   /** Возвраты: деньги вернули гостю */
   refunds?: number;
+  online?: number;
   /** Банкетов закрыто за смену и деньги по банкетам (уже в нал/карте/выручке) */
   banquets?: number;
   banquetRevenue?: number;
@@ -351,6 +354,13 @@ export interface ShiftDetails {
   /** Банкеты, закрытые в смену: расчёт (нал/карта) и предоплата */
   banquets?: { id: number; customerName: string; eventAt: string; total: number; closedAt: string | null; closedBy: string | null; cash: number; card: number; prepaid: number }[];
   banquetMoney?: { cash: number; card: number };
+  orders?: {
+    id: number; source: string; status: string; paymentStatus: string; paymentMethod: string;
+    total: number; customerName: string; deliveryType: string; createdAt: string;
+    paidAt: string | null; closedAt: string | null; cashier: string | null; refunded: boolean;
+    items: { name: string; quantity: number; addons: string[] }[];
+    fiscal: CheckFiscalState | null; fiscalReturn: CheckFiscalState | null;
+  }[];
   checks: {
     id: number; table: string | null; label: string | null; waiter: string | null; waiterId: number | null;
     status: 'open' | 'closed' | 'cancelled'; guests: number | null; openedAt: string; closedAt: string | null;
@@ -477,6 +487,9 @@ export interface SiteOrder {
   paymentStatus: string;
   total: number;
   deliveryPrice?: number;
+  manualDiscount: number;
+  notes: string | null;
+  items: { dishId: number; name: string; quantity: number; price: number; weight: number | null; comment: string | null; addons: { addonId: number; addonName: string; quantity: number; price: number }[] }[];
   closedAt: string | null;
   closedBy: string | null;
   pendingVoids: number;
@@ -500,6 +513,17 @@ export const useCloseSiteOrder = () =>
 
 export const useSiteOrderFiscal = () =>
   useWaiterMutation<number, FiscalResult>(id => apiClient.post(`/api/site-orders/${id}/fiscal`).then(r => r.data));
+
+export const useSiteOrderPrecheck = () =>
+  useWaiterMutation<number, { jobId: number }>(id => apiClient.post(`/api/site-orders/${id}/precheck`).then(r => r.data));
+
+export const useChangeShiftOrderPayment = () =>
+  useWaiterMutation<{ id: number; paymentMethod: 'cash' | 'card' }, { id: number; paymentMethod: string; returned: FiscalResult | null; fiscal: FiscalResult | null; fiscalSkipped?: string | null }>(
+    ({ id, ...body }) => apiClient.put(`/api/shifts/orders/${id}/payment`, body).then(r => r.data));
+
+export const useRefundPosOrder = () =>
+  useWaiterMutation<{ id: number; reason: string }, { id: number; paymentStatus: string; returned: FiscalResult | null; fiscalSkipped?: string | null }>(
+    ({ id, reason }) => apiClient.post(`/api/shifts/orders/${id}/refund`, { reason }).then(r => r.data));
 
 export const useCancelSiteOrder = () =>
   useWaiterMutation<{ id: number; reason: string }, CancelAllResult>(({ id, reason }) =>

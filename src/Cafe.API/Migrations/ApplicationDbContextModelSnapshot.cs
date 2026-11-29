@@ -1668,6 +1668,19 @@ namespace Cafe.API.Migrations
                         .HasColumnType("timestamp without time zone")
                         .HasColumnName("paid_at");
 
+                    b.Property<DateTime?>("RefundedAt")
+                        .HasColumnType("timestamp without time zone")
+                        .HasColumnName("refunded_at");
+
+                    b.Property<int?>("RefundedBy")
+                        .HasColumnType("integer")
+                        .HasColumnName("refunded_by");
+
+                    b.Property<string>("RefundReason")
+                        .HasMaxLength(300)
+                        .HasColumnType("character varying(300)")
+                        .HasColumnName("refund_reason");
+
                     b.Property<string>("PaymentId")
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)")

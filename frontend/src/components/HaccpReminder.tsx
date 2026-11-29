@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Box, Button, Typography } from '@mui/material';
+import { Box, Button, Typography, useTheme } from '@mui/material';
 import { FactCheckOutlined as HaccpIcon } from '@mui/icons-material';
 import { useNavigate } from 'react-router-dom';
 import { useHaccpToday, isOverdue } from '../api/haccp';
@@ -17,6 +17,8 @@ const HaccpReminder: React.FC = () => {
   const { data } = useHaccpToday(allowed);
   const navigate = useNavigate();
   const fullscreen = useIsFullscreen();
+  const theme = useTheme();
+  const lightMode = theme.palette.mode === 'light';
 
   if (!allowed || !data) return null;
   // Только то, чьё время по графику уже наступило
@@ -35,31 +37,32 @@ const HaccpReminder: React.FC = () => {
         position: 'sticky',
         top: fullscreen ? 0 : { xs: 60, md: 72 },
         zIndex: (t) => t.zIndex.appBar - 1,
-        bgcolor: tokens.chili,
-        color: '#fff',
+        bgcolor: lightMode ? '#FFF5D8' : '#342B18',
+        color: 'text.primary',
+        borderLeft: `4px solid ${tokens.saffron}`,
         px: { xs: 2, sm: 3 },
-        py: 1,
+        py: 0.75,
         display: 'flex',
         alignItems: 'center',
         gap: 1.5,
-        boxShadow: '0 2px 8px rgba(0,0,0,0.15)',
+        boxShadow: lightMode ? '0 2px 8px rgba(33,32,31,0.06)' : '0 2px 8px rgba(0,0,0,0.2)',
       }}
     >
-      <HaccpIcon sx={{ flexShrink: 0 }} />
+      <HaccpIcon sx={{ flexShrink: 0, color: lightMode ? '#9A6800' : tokens.saffron }} />
       <Box sx={{ flex: 1, minWidth: 0 }}>
         <Typography sx={{ fontWeight: 700, lineHeight: 1.3 }}>
-          Журналы ХАССП: пора заполнить {pending.length}
+          ХАССП · пора заполнить: {pending.length}
         </Typography>
-        <Typography variant="body2" sx={{ opacity: 0.92, lineHeight: 1.3 }} noWrap title={names.join(', ')}>
+        <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.3 }} noWrap title={names.join(', ')}>
           {names.join(' · ')}
         </Typography>
       </Box>
       <Button
-        variant="contained"
+        variant="outlined"
         onClick={() => navigate('/haccp')}
-        sx={{ bgcolor: '#fff', color: tokens.chili, flexShrink: 0, fontWeight: 700, '&:hover': { bgcolor: 'rgba(255,255,255,0.88)' } }}
+        sx={{ borderColor: lightMode ? '#D5B45A' : '#8C7134', color: 'text.primary', flexShrink: 0, fontWeight: 700 }}
       >
-        Заполнить
+        Открыть журналы
       </Button>
     </Box>
   );
