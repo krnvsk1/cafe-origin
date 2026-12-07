@@ -158,6 +158,14 @@ export const createAppTheme = (mode: 'light' | 'dark') => {
           paperFullScreen: { borderRadius: 0 },
         },
       },
+      MuiDialogContent: {
+        styleOverrides: {
+          root: {
+            // Floating labels extend above the input. Leave room inside the scroll container.
+            '.MuiDialogTitle-root + &:not(.MuiDialogContent-dividers)': { paddingTop: 12 },
+          },
+        },
+      },
       MuiDialogTitle: {
         styleOverrides: { root: { fontWeight: 800, letterSpacing: '-0.02em' } },
       },

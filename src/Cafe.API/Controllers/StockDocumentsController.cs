@@ -354,10 +354,19 @@ namespace Cafe.API.Controllers
             if (doc.Type == StockDocumentTypes.Inventory && ids.Count != r.Lines.Count)
                 return "В инвентаризации каждая позиция должна встречаться один раз";
 
+            if (doc.Type == StockDocumentTypes.Inventory && r.Reason == StockInventoryModes.SelectedOnly
+                && items.Values.All(i => i.Kind == StockItemKinds.Semi))
+                return "Выберите хотя бы одну позицию сырья и укажите её фактический остаток";
+
             doc.Number = string.IsNullOrWhiteSpace(r.Number) ? null : r.Number.Trim();
             doc.Date = (r.Date ?? DateTime.UtcNow);
             doc.SupplierId = doc.Type == StockDocumentTypes.Receipt ? r.SupplierId : null;
-            doc.Reason = doc.Type == StockDocumentTypes.WriteOff ? r.Reason : null;
+            doc.Reason = doc.Type switch
+            {
+                StockDocumentTypes.WriteOff => r.Reason,
+                StockDocumentTypes.Inventory when r.Reason == StockInventoryModes.SelectedOnly => StockInventoryModes.SelectedOnly,
+                _ => null
+            };
             doc.Comment = string.IsNullOrWhiteSpace(r.Comment) ? null : r.Comment.Trim();
 
             var order = 0;

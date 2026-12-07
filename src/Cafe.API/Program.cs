@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.DataProtection;
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
@@ -249,6 +250,16 @@ builder.Services.AddHostedService<TelegramPollingService>();
 
 // Онлайн-оплата ЮKassa (выключено, если не заданы YooKassa:ShopId и YooKassa:SecretKey)
 builder.Services.Configure<YooKassaOptions>(builder.Configuration.GetSection(YooKassaOptions.SectionName));
+var dataProtection = builder.Services.AddDataProtection().SetApplicationName("Cafe");
+var keyDirectory = builder.Configuration["DataProtection:KeyDirectory"];
+if (!string.IsNullOrWhiteSpace(keyDirectory))
+    dataProtection.PersistKeysToFileSystem(new DirectoryInfo(keyDirectory));
+
+builder.Services.AddScoped<Cafe.API.Services.Finance.TBankDraftSettings>();
+builder.Services.Configure<Cafe.API.Services.Finance.TBankDraftOptions>(builder.Configuration.GetSection("TBankDrafts"));
+builder.Services.AddHttpClient<Cafe.API.Services.Finance.TBankDraftClient>(client => client.Timeout = TimeSpan.FromSeconds(20))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+
 builder.Services.AddHttpClient<YooKassaClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddScoped<IPaymentService, PaymentService>();
 builder.Services.AddHostedService<PaymentTimeoutService>();

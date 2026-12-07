@@ -16,8 +16,10 @@ namespace Cafe.Tests
                 .ConfigureWarnings(w => w.Ignore(InMemoryEventId.TransactionIgnoredWarning))
                 .Options);
 
-        [Fact]
-        public async Task Inventory_CountsRawInsideSemiFinished()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Inventory_CountsRawInsideSemiFinished(bool selectedOnly)
         {
             using var db = NewContext();
             var svc = new InventoryService(db, NullLogger<InventoryService>.Instance);
@@ -34,7 +36,7 @@ namespace Cafe.Tests
             db.TechCards.Add(card);
 
             // Пересчитали: 2 кг свинины лежит как есть, 5 кг мяса в маринаде; лук отдельно не считали
-            var doc = new StockDocument { Type = StockDocumentTypes.Inventory };
+            var doc = new StockDocument { Type = StockDocumentTypes.Inventory, Reason = selectedOnly ? StockInventoryModes.SelectedOnly : null };
             doc.Lines.Add(new StockDocumentLine { StockItemId = pork.Id, Quantity = 2, SortOrder = 0 });
             doc.Lines.Add(new StockDocumentLine { StockItemId = marinade.Id, Quantity = 5, SortOrder = 1 });
             db.StockDocuments.Add(doc);
@@ -44,13 +46,21 @@ namespace Cafe.Tests
             await db.SaveChangesAsync();
 
             Assert.Equal(6m, pork.Quantity);      // 2 + 5 × 0,8
-            Assert.Equal(1.25m, onion.Quantity);  // весь лук — в маринаде: 5 × 0,25
+            Assert.Equal(selectedOnly ? 3m : 1.25m, onion.Quantity);
             var porkLine = doc.Lines.Single(l => l.StockItemId == pork.Id);
             Assert.Equal(4m, porkLine.SemiQuantity);
             Assert.Equal(10m, porkLine.ExpectedQuantity);
-            var onionLine = doc.Lines.Single(l => l.StockItemId == onion.Id);
-            Assert.Equal(0m, onionLine.Quantity);
-            Assert.Equal(1.25m, onionLine.SemiQuantity);
+            if (selectedOnly)
+            {
+                Assert.DoesNotContain(doc.Lines, l => l.StockItemId == onion.Id);
+                Assert.False(await db.StockMovements.AnyAsync(m => m.StockItemId == onion.Id));
+            }
+            else
+            {
+                var onionLine = doc.Lines.Single(l => l.StockItemId == onion.Id);
+                Assert.Equal(0m, onionLine.Quantity);
+                Assert.Equal(1.25m, onionLine.SemiQuantity);
+            }
             Assert.Equal(0m, marinade.Quantity);  // сам п/ф на складе не хранится
 
             // Отмена документа возвращает остатки

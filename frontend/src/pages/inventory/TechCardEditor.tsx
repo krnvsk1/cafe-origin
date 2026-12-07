@@ -81,7 +81,8 @@ const TechCardEditor: React.FC<Props> = ({ open, target, id, onClose }) => {
 
   const [lines, setLines] = React.useState<LineState[]>([emptyLine()]);
   const [outputWeight, setOutputWeight] = React.useState('');
-  const [yieldQuantity, setYieldQuantity] = React.useState('1');
+  const [yieldQuantity, setYieldQuantity] = React.useState('');
+  const [autoYield, setAutoYield] = React.useState(true);
   const [instructions, setInstructions] = React.useState('');
   const [error, setError] = React.useState('');
   const [copyOpen, setCopyOpen] = React.useState(false);
@@ -99,7 +100,8 @@ const TechCardEditor: React.FC<Props> = ({ open, target, id, onClose }) => {
     const card = data.card;
     setLines(card ? fromCard(card) : [emptyLine()]);
     setOutputWeight(card?.outputWeight ? String(card.outputWeight) : '');
-    setYieldQuantity(card ? String(card.yieldQuantity) : '1');
+    setYieldQuantity(card ? String(card.yieldQuantity) : '');
+    setAutoYield(!card);
     setInstructions(card?.instructions ?? '');
     setError('');
     setCopyOpen(false);
@@ -127,7 +129,14 @@ const TechCardEditor: React.FC<Props> = ({ open, target, id, onClose }) => {
     l.subDishId ? num(l.amount) * (dishesById.get(l.subDishId)?.cost ?? 0)
       : l.stockItemId ? lineGross(l) * (itemsById.get(l.stockItemId)?.unitCost ?? 0) : 0;
   const totalCost = lines.reduce((s, l) => s + lineCost(l), 0);
-  const yieldNum = num(yieldQuantity) || 1;
+  const semiItem = target === 'semi' ? itemsById.get(id) : undefined;
+  const ingredients = lines.filter(line => line.stockItemId || line.subDishId);
+  const sameUnits = semiItem && ingredients.length > 0 && ingredients.every(line => line.unit === semiItem.unit);
+  const calculatedYield = sameUnits
+    ? Math.round(ingredients.reduce((sum, line) => sum + lineGross(line) * (1 - num(line.loss) / 100), 0) * 1000) / 1000
+    : null;
+  const effectiveYield = autoYield && calculatedYield !== null ? String(calculatedYield) : yieldQuantity;
+  const yieldNum = num(effectiveYield) || 1;
   const portionCost = target === 'semi' ? totalCost / yieldNum : totalCost;
   const price = data?.price ?? null;
   const foodCost = price && price > 0 ? Math.round((totalCost / price) * 1000) / 10 : null;
@@ -140,7 +149,7 @@ const TechCardEditor: React.FC<Props> = ({ open, target, id, onClose }) => {
     const bad = filled.find(l => num(l.amount) <= 0);
     if (bad) { setError(`Укажите количество для «${bad.name}»`); return; }
     if (lines.some(l => l.kind !== 'dish' && !l.stockItemId && l.amount)) { setError('В одной из строк не выбран ингредиент'); return; }
-    if (target === 'semi' && num(yieldQuantity) <= 0) { setError('Укажите выход полуфабриката'); return; }
+    if (target === 'semi' && num(effectiveYield) <= 0) { setError('Укажите выход полуфабриката'); return; }
 
     try {
       await save.mutateAsync({
@@ -148,7 +157,7 @@ const TechCardEditor: React.FC<Props> = ({ open, target, id, onClose }) => {
         id,
         data: {
           outputWeight: outputWeight ? num(outputWeight) : null,
-          yieldQuantity: target === 'semi' ? num(yieldQuantity) : 1,
+          yieldQuantity: target === 'semi' ? num(effectiveYield) : 1,
           instructions: instructions.trim() || null,
           lines: filled.map(l => (l.subDishId
             ? { subDishId: l.subDishId, gross: num(l.amount), lossPercent: 0 }
@@ -185,7 +194,6 @@ const TechCardEditor: React.FC<Props> = ({ open, target, id, onClose }) => {
     }
   };
 
-  const semiItem = target === 'semi' ? itemsById.get(id) : undefined;
   const sourceDishes = (dishesData?.dishes ?? []).filter(d => d.techCard === 'own' && !(target === 'dish' && d.id === id));
   const busy = save.isPending || remove.isPending;
   const subtitle = target === 'dish' ? 'Техкарта блюда' : target === 'addon' ? 'Техкарта добавки' : 'Техкарта полуфабриката';
@@ -494,17 +502,24 @@ const TechCardEditor: React.FC<Props> = ({ open, target, id, onClose }) => {
 
             <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: '1fr 1fr' }, gap: 1.5 }}>
               {target === 'semi' ? (
+                <Box>
                 <TextField
+                  fullWidth
                   label="Выход партии"
                   type="number"
-                  value={yieldQuantity}
-                  onChange={e => setYieldQuantity(e.target.value)}
-                  helperText="Сколько полуфабриката получается из этого состава"
+                  value={effectiveYield}
+                  onChange={e => { setAutoYield(false); setYieldQuantity(e.target.value); }}
+                  helperText={calculatedYield === null ? 'Если единицы различаются, укажите фактический выход'
+                    : autoYield ? 'Рассчитано из брутто с учётом потерь' : `Выход по ингредиентам с учётом потерь: ${calculatedYield}`}
                   slotProps={{
                     input: { endAdornment: <InputAdornment position="end">{semiItem ? UNIT_LABELS[semiItem.unit] : ''}</InputAdornment> },
                     htmlInput: { min: 0, step: 'any', inputMode: 'decimal' },
                   }}
                 />
+                {!autoYield && calculatedYield !== null && (
+                  <Button size="small" onClick={() => setAutoYield(true)}>Рассчитать по потерям</Button>
+                )}
+                </Box>
               ) : (
                 <TextField
                   label="Выход готового блюда"

@@ -26,6 +26,7 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       PORT: "8080"
+      DataProtection__KeyDirectory: /app/data-protection-keys
       ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=cafe;Username=cafe;Password=${POSTGRES_PASSWORD}"
       JwtSettings__SecretKey: ${JWT_SECRET_KEY:?Задайте JWT_SECRET_KEY в .env}
       Cors__AllowedOrigins__0: https://${DOMAIN}
@@ -46,6 +47,7 @@ services:
     volumes:
       - uploads:/app/wwwroot/uploads
       - api_logs:/app/logs
+      - api_data_protection:/app/data-protection-keys
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/live"]
@@ -105,6 +107,7 @@ volumes:
   postgres_data:
   uploads:
   api_logs:
+  api_data_protection:
   caddy_data:
   caddy_config:
 

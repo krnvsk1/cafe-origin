@@ -21,6 +21,8 @@ import FiscalSettingsDialog from './inventory/FiscalSettingsDialog';
 import ReceiptLayoutDialog from './inventory/ReceiptLayoutDialog';
 import MercurySettingsDialog from './inventory/MercurySettingsDialog';
 import PrinterSettingsDialog from './inventory/PrinterSettingsDialog';
+import { useTBankSettings } from '../api/tbank';
+import TBankSettingsDialog from './inventory/TBankSettingsDialog';
 import PrecheckLayoutDialog from './inventory/PrecheckLayoutDialog';
 import { usePrintingState, agentOnline } from '../api/printing';
 import { TitleWithHint } from '../components/Hint';
@@ -148,13 +150,14 @@ const ServiceModesCard: React.FC = () => {
 /** Настройка интеграций: ЕГАИС, Честный знак, СБИС — подключение и статус в одном месте */
 const IntegrationsPage: React.FC = () => {
   const location = useLocation();
+  const tbank = useTBankSettings();
   const { data: egais, isLoading: egaisLoading } = useEgaisState();
   const { data: chz, isLoading: chzLoading } = useChzState();
   const { data: edo, isLoading: edoLoading } = useEdoState();
   const { data: fiscal, isLoading: fiscalLoading } = useFiscalState(true);
   const { data: mercury, isLoading: mercuryLoading } = useMercuryState();
   const { data: printing, isLoading: printingLoading } = usePrintingState();
-  const [open, setOpen] = React.useState<'egais' | 'chz' | 'sbis' | 'mercury' | 'kkt' | 'layout' | 'printer' | 'precheck' | null>(null);
+  const [open, setOpen] = React.useState<'egais' | 'chz' | 'sbis' | 'mercury' | 'kkt' | 'layout' | 'printer' | 'precheck' | 'tbank' | null>(null);
 
   // Переход из вкладки склада: /admin/integrations#chz — прокручиваем к нужной карточке
   React.useEffect(() => {
@@ -189,6 +192,17 @@ const IntegrationsPage: React.FC = () => {
 
       <BrandCard />
       <ServiceModesCard />
+
+      <Card
+        id="tbank"
+        title="Т‑Бизнес"
+        purpose="Черновики платёжных поручений из приходных накладных"
+        loading={tbank.isLoading}
+        status={tbank.isError ? 'error' : tbank.data?.configured ? 'ok' : 'off'}
+        statusText={tbank.isError ? 'Ошибка загрузки' : tbank.data?.configured ? 'Настроено' : 'Не подключено'}
+        error={tbank.isError ? apiError(tbank.error) : null}
+        onSetup={() => tbank.isError ? void tbank.refetch() : setOpen('tbank')}
+      />
 
       <Card
         id="egais"
@@ -298,6 +312,7 @@ const IntegrationsPage: React.FC = () => {
         )}
       />
 
+      {open === 'tbank' && tbank.data && <TBankSettingsDialog {...tbank.data} onClose={() => setOpen(null)} />}
       <EgaisSettingsDialog open={open === 'egais'} onClose={() => setOpen(null)} />
       <ChzSettingsDialog open={open === 'chz'} onClose={() => setOpen(null)} />
       {fiscal && <ReceiptLayoutDialog open={open === 'layout'} state={fiscal} onClose={() => setOpen(null)} />}
