@@ -107,6 +107,8 @@ namespace Cafe.API.Services
                     break;
 
                 case StockDocumentTypes.Inventory:
+                    if (document.Reason == StockInventoryModes.SelectedOnly && items.Values.All(i => i.Kind == StockItemKinds.Semi))
+                        throw new InventoryException("В точечной инвентаризации нужна хотя бы одна позиция сырья");
                     var inSemis = await ExpandSemiLinesAsync(document, items);
                     foreach (var line in document.Lines)
                     {
@@ -156,6 +158,8 @@ namespace Cafe.API.Services
                 line.Price = Math.Round(calc.UnitCost(semi.Id), 4);
                 line.Sum = 0;
             }
+
+            if (document.Reason == StockInventoryModes.SelectedOnly) return result;
 
             var order = document.Lines.Count == 0 ? 0 : document.Lines.Max(l => l.SortOrder) + 1;
             foreach (var rawId in result.Keys)

@@ -591,3 +591,30 @@ export const useConsumptionReport = (from: string, to: string) =>
   });
 
 export const recalculateStock = () => apiClient.post<{ changed: number }>('/api/inventory/recalculate').then(r => r.data);
+
+export interface TBankDraftPreview {
+  recipientName: string;
+  inn: string;
+  bankAcnt: string;
+  bankBik: string;
+  corrAccount: string | null;
+  amount: number;
+  paymentPurpose: string;
+  documentNumber: string;
+  kpp: string;
+  senderAccount: string;
+}
+
+interface TBankDraftReference { documentId: string }
+
+const tBankDraftPath = (id: number) => `/api/inventory/documents/${id}/tbank-draft`;
+
+export const fetchTBankDraft = (id: number) =>
+  apiClient.get<TBankDraftPreview | TBankDraftReference>(tBankDraftPath(id)).then(r => r.data);
+
+export const createTBankDraft = (id: number, input: {
+  preview: TBankDraftPreview;
+  documentNumber: string;
+  kpp: string;
+  paymentPurpose: string;
+}) => apiClient.post<TBankDraftReference>(tBankDraftPath(id), input).then(r => r.data);

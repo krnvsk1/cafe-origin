@@ -28,6 +28,11 @@ namespace Cafe.API.Models
         public static readonly string[] All = { Receipt, WriteOff, Inventory };
     }
 
+    public static class StockInventoryModes
+    {
+        public const string SelectedOnly = "selected_only";
+    }
+
     public static class StockDocumentStatuses
     {
         public const string Draft = "draft";
@@ -192,7 +197,7 @@ namespace Cafe.API.Models
         [ForeignKey(nameof(SupplierId))]
         public Supplier? Supplier { get; set; }
 
-        /// <summary>Причина списания: spoilage, expired, staff, other</summary>
+        /// <summary>Причина списания или режим инвентаризации выбранных позиций</summary>
         [MaxLength(30)]
         [Column("reason")]
         public string? Reason { get; set; }

@@ -18,8 +18,12 @@ import { useQueryClient } from '@tanstack/react-query';
 import { resolveMediaUrl } from '../../utils/media';
 import { tokens } from '../../theme';
 import { StatusChip } from './ui';
+import { P, useCan } from '../../auth/permissions';
+import TBankDraftDialog from './TBankDraftDialog';
 import StockItemDialog from './StockItemDialog';
 import { SupplierDialog } from './SuppliersTab';
+
+const SELECTED_ONLY = 'selected_only';
 
 interface Props {
   open: boolean;
@@ -68,6 +72,8 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
   const t = tokens[theme.palette.mode];
   const fullScreen = useMediaQuery(theme.breakpoints.down('md'));
 
+  const can = useCan();
+  const [bankDraftId, setBankDraftId] = React.useState<number | null>(null);
   const [id, setId] = React.useState<number | null>(documentId);
   const { data: doc, isLoading } = useStockDocument(open ? id : null);
   // Тип берём из документа, если он уже загружен (открыт из истории позиции)
@@ -89,6 +95,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
   const [date, setDate] = React.useState(toDateInput());
   const [supplier, setSupplier] = React.useState<Supplier | null>(null);
   const [reason, setReason] = React.useState('spoilage');
+  const [inventoryMode, setInventoryMode] = React.useState(SELECTED_ONLY);
   const [comment, setComment] = React.useState('');
   const [lines, setLines] = React.useState<LineState[]>([emptyLine()]);
   const [error, setError] = React.useState('');
@@ -109,6 +116,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
   React.useEffect(() => {
     if (!open) return;
     setId(documentId);
+    setBankDraftId(null);
     setError('');
     setInfo('');
     setDirty(false);
@@ -117,6 +125,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
       setDate(toDateInput());
       setSupplier(null);
       setReason('spoilage');
+      setInventoryMode(SELECTED_ONLY);
       setComment('');
       setLines([emptyLine()]);
     }
@@ -127,6 +136,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
     setNumber(doc.number ?? '');
     setDate(toDateInput(doc.date));
     setReason(doc.reason ?? 'spoilage');
+    setInventoryMode(doc.reason === SELECTED_ONLY ? SELECTED_ONLY : 'all');
     setComment(doc.comment ?? '');
     setSupplier(doc.supplierId ? suppliers.find(s => s.id === doc.supplierId) ?? { id: doc.supplierId, name: doc.supplierName ?? '' } as Supplier : null);
     setLines(doc.lines.map(l => ({
@@ -215,6 +225,10 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
         return null;
       }
     }
+    if (type === 'inventory' && inventoryMode === SELECTED_ONLY && used.every(l => l.isSemi)) {
+      setError('Выберите позицию сырья и укажите фактический остаток. Если она есть только в полуфабрикате, укажите 0.');
+      return null;
+    }
     if (filled.length !== lines.filter(l => l.stockItemId || l.quantity || l.price).length) {
       setError('В одной из строк не выбрана позиция');
       return null;
@@ -224,7 +238,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
       number: number.trim() || null,
       date,
       supplierId: type === 'receipt' ? supplier?.id ?? null : null,
-      reason: type === 'writeoff' ? reason : null,
+      reason: type === 'writeoff' ? reason : type === 'inventory' && inventoryMode === SELECTED_ONLY ? SELECTED_ONLY : null,
       comment: comment.trim() || null,
       lines: used.map(l => ({
         stockItemId: l.stockItemId!,
@@ -355,8 +369,8 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
 
     if (readOnly && l.isSemi) {
       return (
-        <Box key={l.key} sx={{ display: 'flex', alignItems: 'center', gap: 1.5, py: 1.25, borderTop: index ? '1px solid' : 0, borderColor: 'divider' }}>
-          <Typography sx={{ flex: 1, fontWeight: 500 }}>{l.name} <Typography component="span" variant="caption" color="text.secondary">полуфабрикат</Typography></Typography>
+        <Box key={l.key} sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, alignItems: { xs: 'stretch', sm: 'center' }, gap: { xs: 0.5, sm: 1.5 }, py: 1.25, borderTop: index ? '1px solid' : 0, borderColor: 'divider' }}>
+          <Typography sx={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere', fontWeight: 500 }}>{l.name} <Typography component="span" variant="caption" color="text.secondary">полуфабрикат</Typography></Typography>
           <Typography sx={{ fontVariantNumeric: 'tabular-nums' }}>{fmtQty(num(l.quantity), l.unit)} → в товарах</Typography>
         </Box>
       );
@@ -364,8 +378,8 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
 
     if (readOnly) {
       return (
-        <Box key={l.key} sx={{ display: 'flex', alignItems: 'center', gap: 1.5, py: 1.25, borderTop: index ? '1px solid' : 0, borderColor: 'divider' }}>
-          <Typography sx={{ flex: 1, fontWeight: 500 }}>{l.name}</Typography>
+        <Box key={l.key} sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, alignItems: { xs: 'stretch', sm: 'center' }, gap: { xs: 0.5, sm: 1.5 }, py: 1.25, borderTop: index ? '1px solid' : 0, borderColor: 'divider' }}>
+          <Typography sx={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere', fontWeight: 500 }}>{l.name}</Typography>
           {type === 'inventory' ? (
             <Box sx={{ textAlign: 'right' }}>
               <Typography sx={{ fontVariantNumeric: 'tabular-nums' }}>
@@ -396,16 +410,18 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
         sx={{
           display: 'grid',
           gridTemplateColumns: {
-            xs: '1fr 1fr 1fr 40px',
+            xs: type === 'inventory' ? 'minmax(0,1fr) minmax(0,1fr) 40px' : 'repeat(3, minmax(0,1fr)) 40px',
             md: type === 'receipt' ? 'minmax(0,1fr) 120px 130px 130px 40px' : type === 'inventory' ? 'minmax(0,1fr) 110px 130px 110px 40px' : 'minmax(0,1fr) 140px 40px',
           },
           gridTemplateAreas: {
-            xs: type === 'writeoff' ? '"item item item del" "qty qty qty del"' : '"item item item del" "a b c del"',
+            xs: type === 'writeoff' ? '"item item item del" "qty qty qty del"'
+              : type === 'inventory' ? '"item item del" "b c c"' : '"item item item del" "a b c del"',
             md: 'none',
           },
           gap: 1,
+          rowGap: { xs: 1.5, md: 1 },
           alignItems: 'start',
-          py: 1.25,
+          py: { xs: 1.75, md: 1.25 },
           borderTop: index ? '1px solid' : 0,
           borderColor: 'divider',
         }}
@@ -440,7 +456,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
               ) : (
                 <li key={key} {...rest}>
                   <Box sx={{ flex: 1, minWidth: 0 }}>
-                    <Typography noWrap>{o.name}</Typography>
+                    <Typography sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>{o.name}</Typography>
                     <Typography variant="caption" color="text.secondary">
                       {o.kind === 'semi' ? 'Полуфабрикат · вес разложится на товары по техкарте' : `${o.category || 'Без категории'} · остаток ${fmtQty(o.quantity, o.unit)}`}
                     </Typography>
@@ -449,7 +465,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
               );
             }}
             noOptionsText="Начните вводить название"
-            renderInput={params => <TextField {...params} placeholder="Позиция" />}
+            renderInput={params => <TextField {...params} label="Позиция" />}
           />
           {type === 'inventory' && l.expected !== null && (
             <Typography variant="caption" color="text.secondary" sx={{ display: { md: 'none' }, mt: 0.5, ml: 0.5 }}>
@@ -473,7 +489,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
         <TextField
           size="small"
           type="number"
-          placeholder={type === 'inventory' ? 'Факт' : 'Кол-во'}
+          label={type === 'inventory' ? 'Факт' : 'Кол-во'}
           value={l.quantity}
           onChange={e => setQuantity(l, e.target.value)}
           sx={{ gridArea: { xs: type === 'writeoff' ? 'qty' : type === 'inventory' ? 'b' : 'a', md: 'auto' } }}
@@ -488,7 +504,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
             <TextField
               size="small"
               type="number"
-              placeholder="Цена"
+              label="Цена"
               value={l.price}
               onChange={e => setPrice(l, e.target.value)}
               sx={{ gridArea: { xs: 'b', md: 'auto' } }}
@@ -500,7 +516,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
             <TextField
               size="small"
               type="number"
-              placeholder="Сумма"
+              label="Сумма"
               value={l.sum}
               onChange={e => setSum(l, e.target.value)}
               sx={{ gridArea: { xs: 'c', md: 'auto' } }}
@@ -514,7 +530,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
 
         {type === 'inventory' && (
           <Box sx={{ gridArea: { xs: 'c', md: 'auto' }, display: 'flex', alignItems: 'center', height: 40, justifyContent: 'flex-end', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: diff === null || diff === 0 ? 'text.secondary' : diff < 0 ? tokens.chili : tokens.herb }}>
-            {diff === null ? '' : diff === 0 ? 'сходится' : `${diff > 0 ? '+' : ''}${fmtQty(diff)}`}
+            {diff === null ? '' : diff === 0 ? 'сходится' : `${diff > 0 ? '+' : ''}${fmtQty(diff, l.unit)}`}
           </Box>
         )}
 
@@ -573,6 +589,7 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
                 )}
                 <TextField
                   label="Дата"
+                  sx={type === 'inventory' ? { gridColumn: { xs: '1 / -1', md: 'auto' }, minWidth: 0 } : undefined}
                   type="date"
                   value={date}
                   onChange={e => { setDate(e.target.value); setDirty(true); }}
@@ -611,6 +628,15 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
                   </TextField>
                 )}
                 {type === 'inventory' && (
+                  <TextField select label="Режим инвентаризации" value={inventoryMode}
+                    sx={{ gridColumn: { xs: '1 / -1', md: 'auto' },
+                      '& .MuiSelect-select': { whiteSpace: { xs: 'normal', md: 'nowrap' } } }}
+                    onChange={e => { setInventoryMode(e.target.value); setDirty(true); }}>
+                    <MenuItem value={SELECTED_ONLY}>Только выбранные позиции</MenuItem>
+                    <MenuItem value="all">С добавлением сырья из техкарт</MenuItem>
+                  </TextField>
+                )}
+                {type === 'inventory' && inventoryMode !== SELECTED_ONLY && (
                   <Button
                     onClick={fillInventory}
                     disabled={filling}
@@ -644,8 +670,8 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
                   <span />
                 </Box>
               )}
-              {lines.map(renderLine)}
-              {!readOnly && missingFromSemis.length > 0 && (
+              <Box sx={{ pt: readOnly ? 0 : 1 }}>{lines.map(renderLine)}</Box>
+              {!readOnly && inventoryMode !== SELECTED_ONLY && missingFromSemis.length > 0 && (
                 <Alert severity="info" sx={{ mt: 1 }}>
                   В полуфабрикатах есть товары, которых нет в списке: {missingFromSemis.map(id => allItems.find(i => i.id === id)?.name ?? `#${id}`).join(', ')}.
                   При проведении они добавятся — их остаток будет равен количеству в полуфабрикатах. Если они лежат и отдельно, добавьте строку и укажите, сколько.
@@ -653,7 +679,9 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
               )}
               {!readOnly && type === 'inventory' && (
                 <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
-                  Можно добавить полуфабрикат (маринованное мясо, соус) и указать его вес — товары посчитаются по техкарте и прибавятся к факту.
+                  {inventoryMode === SELECTED_ONLY
+                    ? 'Укажите, сколько сырья лежит отдельно. Если оно есть только в полуфабрикате, укажите 0 и добавьте вес полуфабриката. В остаток попадёт только выбранное сырьё.'
+                    : 'Можно добавить полуфабрикат и указать его вес. Сырьё из техкарты прибавится к факту.'}
                 </Typography>
               )}
               {!readOnly && (
@@ -781,6 +809,11 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
           </>
         ) : (
           <>
+            {doc?.status === 'posted' && doc.type === 'receipt' && can(P.Finance) && can(P.InventoryView) && (
+              <Button variant="outlined" disabled={busy} onClick={() => setBankDraftId(doc.id)}>
+                Черновик в Т‑Бизнесе
+              </Button>
+            )}
             {doc?.status === 'posted' && (
               <Button onClick={() => setConfirm('cancel')} disabled={busy} sx={{ color: tokens.chili, mr: 'auto' }}>
                 Отменить документ
@@ -790,6 +823,8 @@ const DocumentEditor: React.FC<Props> = ({ open, type: initialType, documentId, 
           </>
         )}
       </DialogActions>
+
+      {open && bankDraftId !== null && <TBankDraftDialog id={bankDraftId} onClose={() => setBankDraftId(null)} />}
 
       <StockItemDialog
         open={!!newItem}
